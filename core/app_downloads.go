@@ -520,32 +520,41 @@ func (manager *nativeDownloads) localPlan(drama string, index int) (nativePlan, 
 	if !nativeDramaAvailable(nativeDrama{ID: drama}) {
 		return nativePlan{}, false, errNativeBuildSource
 	}
+	jobID := nativeDownloadID(drama, index)
 	manager.mu.Lock()
-	defer manager.mu.Unlock()
-	record := manager.jobs[nativeDownloadID(drama, index)]
+	record := manager.jobs[jobID]
 	if record == nil {
+		manager.mu.Unlock()
 		return nativePlan{}, false, nil
 	}
-	if !nativeDownloadAvailable(record.nativeDownloadJob) {
+	snapshot := *record
+	root := manager.root
+	manager.mu.Unlock()
+
+	if !nativeDownloadAvailable(snapshot.nativeDownloadJob) {
 		return nativePlan{}, false, errNativeBuildSource
 	}
-	if record.State != "completed" {
-		if (record.File != "" || record.Output != "") && record.State != "converting" {
+	if snapshot.State != "completed" {
+		if (snapshot.File != "" || snapshot.Output != "") && snapshot.State != "converting" {
 			return nativePlan{}, true, errNativeLocalFile
 		}
 		return nativePlan{}, false, nil
 	}
-	path := filepath.Join(manager.jobDirectory(record.nativeDownloadJob), record.File)
-	if record.Output != "" {
-		path = manager.outputFile(record.Output)
+	path := filepath.Join(jobDirectoryAt(root, snapshot.nativeDownloadJob), snapshot.File)
+	if snapshot.Output != "" {
+		path = outputFileAt(root, snapshot.Output)
 	}
-	if !manager.localFilesValid(*record) {
-		record.State, record.Error = "failed", "本地文件缺失，请重新下载"
-		record.Archived = false
-		_ = manager.saveLocked()
+	if !localFilesValidAt(root, snapshot) {
+		manager.mu.Lock()
+		if current := manager.jobs[jobID]; current != nil && current.State == "completed" && current.Revision == snapshot.Revision && manager.root == root {
+			current.State, current.Error = "failed", "本地文件缺失，请重新下载"
+			current.Archived = false
+			_ = manager.saveLocked()
+		}
+		manager.mu.Unlock()
 		return nativePlan{}, true, errNativeLocalFile
 	}
-	return nativePlan{URL: path, Key: record.Key, Local: true, Quality: record.ActualQuality,
+	return nativePlan{URL: path, Key: snapshot.Key, Local: true, Quality: snapshot.ActualQuality,
 		Qualities: []int{}, Headers: map[string]string{}, RouteCount: 1}, true, nil
 }
 

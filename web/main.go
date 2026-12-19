@@ -16,6 +16,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -197,7 +198,10 @@ func probeExistingInstance(listenAddr string) (string, bool) {
 		return "", false
 	}
 	targetURL := fmt.Sprintf("http://127.0.0.1:%s", port)
-	client := &http.Client{Timeout: 1500 * time.Millisecond}
+	client := &http.Client{
+		Timeout:   1500 * time.Millisecond,
+		Transport: &http.Transport{Proxy: nil},
+	}
 	resp, err := client.Get(targetURL + "/api/bootstrap")
 	if err != nil {
 		return "", false
@@ -368,8 +372,16 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	go appServer.converter.run(ctx)
-	go store.runBackgroundFollowChecker(ctx)
+	var bgWG sync.WaitGroup
+	bgWG.Add(2)
+	go func() {
+		defer bgWG.Done()
+		appServer.converter.run(ctx)
+	}()
+	go func() {
+		defer bgWG.Done()
+		store.runBackgroundFollowChecker(ctx)
+	}()
 
 	httpServer := &http.Server{
 		Handler:           appServer.routes(),
@@ -418,9 +430,12 @@ func main() {
 		}
 	}
 
+	appServer.close()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 	defer cancel()
 	_ = httpServer.Shutdown(shutdownCtx)
+	stop()
+	bgWG.Wait()
 	core.ShutdownEngine()
 	_ = os.RemoveAll(tempRoot)
 }

@@ -600,6 +600,9 @@ func decodeYeguoResponse(body []byte, access *yeguoAccess) (map[string]any, erro
 		return nil, err
 	}
 	if signature := mapString(envelope, "sign"); signature != "" {
+		if access == nil {
+			return nil, errYeguoDecode
+		}
 		expected, err := yeguoResponseSignature(envelope, access.signKey)
 		if err != nil || subtle.ConstantTimeCompare([]byte(expected), []byte(strings.ToLower(signature))) != 1 {
 			return nil, errYeguoDecode

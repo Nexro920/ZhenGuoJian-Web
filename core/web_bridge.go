@@ -359,22 +359,26 @@ func CompletedDownloadFile(jobID string) (string, string, string, int, error) {
 	}
 	manager := engine.downloads
 	manager.mu.Lock()
-	defer manager.mu.Unlock()
 	record := manager.jobs[jobID]
 	if record == nil || record.State != "completed" {
+		manager.mu.Unlock()
 		return "", "", "", 0, errors.New("下载文件不存在或尚未完成")
 	}
-	if !nativeDownloadAvailable(record.nativeDownloadJob) {
+	snapshot := *record
+	root := manager.root
+	manager.mu.Unlock()
+
+	if !nativeDownloadAvailable(snapshot.nativeDownloadJob) {
 		return "", "", "", 0, errNativeBuildSource
 	}
-	if !manager.localFilesValid(*record) {
+	if !localFilesValidAt(root, snapshot) {
 		return "", "", "", 0, errNativeLocalFile
 	}
-	path := filepath.Join(manager.jobDirectory(record.nativeDownloadJob), record.File)
-	if record.Output != "" {
-		path = manager.outputFile(record.Output)
+	path := filepath.Join(jobDirectoryAt(root, snapshot.nativeDownloadJob), snapshot.File)
+	if snapshot.Output != "" {
+		path = outputFileAt(root, snapshot.Output)
 	}
-	return path, record.Drama.Source, record.Drama.Title, record.Index, nil
+	return path, snapshot.Drama.Source, snapshot.Drama.Title, snapshot.Index, nil
 }
 
 func LocalEpisodeFile(dramaID string, index int) (string, string, int, bool, error) {
@@ -398,13 +402,45 @@ func ShutdownEngine() {
 	if engine == nil {
 		return
 	}
+	engine.mu.Lock()
+	engine.closed = true
+	stream := engine.stream
+	engine.stream = nil
+	engine.mu.Unlock()
+
+	engine.playbackMu.Lock()
+	playbackCancel := engine.playbackCancel
+	engine.playbackCancel = nil
+	engine.playbackMu.Unlock()
+	if playbackCancel != nil {
+		playbackCancel()
+	}
+
+	engine.readMu.Lock()
+	for key, req := range engine.reads {
+		if req.cancel != nil {
+			req.cancel()
+			req.cancel = nil
+			engine.reads[key] = req
+		}
+	}
+	engine.readMu.Unlock()
+
 	if engine.downloads != nil {
 		engine.downloads.close()
 	}
-	engine.mu.Lock()
-	stream := engine.stream
-	engine.mu.Unlock()
-	if stream != nil && stream.server != nil {
-		_ = stream.server.Close()
+	if stream != nil {
+		stream.close()
+	}
+	if engine.downloader != nil {
+		if engine.downloader.client != nil {
+			engine.downloader.client.CloseIdleConnections()
+		}
+		if engine.downloader.huangdouInsecure != nil {
+			engine.downloader.huangdouInsecure.CloseIdleConnections()
+		}
+		if engine.downloader.yeguo != nil && engine.downloader.yeguo.httpClient != nil {
+			engine.downloader.yeguo.httpClient.CloseIdleConnections()
+		}
 	}
 }

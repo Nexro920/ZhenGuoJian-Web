@@ -108,6 +108,19 @@ func (d *Downloader) loadRankingPage(ctx context.Context, board rankingBoard, pa
 	cache.pending[key] = pending
 	cache.mu.Unlock()
 
+	completed := false
+	defer func() {
+		if !completed {
+			cache.mu.Lock()
+			if cache.pending[key] == pending {
+				delete(cache.pending, key)
+			}
+			pending.err = errors.New("榜单加载异常，请重试")
+			close(pending.done)
+			cache.mu.Unlock()
+		}
+	}()
+
 	result, err := d.fetchRankingPage(ctx, board, page)
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
@@ -140,6 +153,7 @@ func (d *Downloader) loadRankingPage(ctx context.Context, board rankingBoard, pa
 	pending.page, pending.err = cloneRankingPage(result), err
 	delete(cache.pending, key)
 	close(pending.done)
+	completed = true
 	return result, err
 }
 

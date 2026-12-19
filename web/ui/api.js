@@ -215,10 +215,46 @@
   }
 
   async function requestJSON(url, options) {
-    const resp = await fetch(url, {
-      credentials: "same-origin",
-      ...options
-    });
+    const opts = options ? { ...options } : {};
+    const timeoutMs = typeof opts.timeoutMs === "number" ? opts.timeoutMs : 45000;
+    delete opts.timeoutMs;
+
+    let controller = null;
+    let timer = null;
+    let onAbort = null;
+    const callerSignal = opts.signal;
+    if (timeoutMs > 0 && typeof AbortController === "function") {
+      controller = new AbortController();
+      if (callerSignal) {
+        if (callerSignal.aborted) {
+          controller.abort();
+        } else {
+          onAbort = () => controller.abort();
+          callerSignal.addEventListener("abort", onAbort, { once: true });
+        }
+      }
+      timer = setTimeout(() => controller.abort(), timeoutMs);
+      opts.signal = controller.signal;
+    }
+
+    let resp;
+    try {
+      resp = await fetch(url, {
+        credentials: "same-origin",
+        ...opts
+      });
+    } catch (err) {
+      if (err && err.name === "AbortError" && (!callerSignal || !callerSignal.aborted)) {
+        const timeoutErr = new Error("请求超时，请稍后重试");
+        timeoutErr.code = "timeout";
+        throw timeoutErr;
+      }
+      throw err;
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (callerSignal && onAbort) callerSignal.removeEventListener("abort", onAbort);
+    }
+
     let body = null;
     try {
       body = await resp.json();
@@ -230,6 +266,9 @@
       const err = new Error(msg);
       err.code = (body && body.code) || "";
       err.status = resp.status;
+      if (resp.status === 403 && window.ZGJApp && typeof window.ZGJApp.handleAuthForbidden === "function") {
+        window.ZGJApp.handleAuthForbidden();
+      }
       throw err;
     }
     return body;
@@ -827,6 +866,7 @@
     let dramaLookup = null;
     let dramaUpdater = null;
     let observer = null;
+    const observedEls = new WeakSet();
 
     function isBlobReferenced(blobUrl) {
       for (const v of resolvedMap.values()) {
@@ -836,15 +876,25 @@
       for (let i = 0; i < imgs.length; i++) {
         if (imgs[i].getAttribute("src") === blobUrl) return true;
       }
+      const bgs = document.querySelectorAll("[data-cover-bg]");
+      for (let i = 0; i < bgs.length; i++) {
+        if ((bgs[i].style.backgroundImage || "").includes(blobUrl)) return true;
+      }
       return false;
     }
 
     function storeResolved(key, blobUrl) {
       if (!key || !blobUrl) return;
+      let replacedUrl = "";
       if (resolvedMap.has(key)) {
+        const prev = resolvedMap.get(key);
+        if (prev && prev !== blobUrl) replacedUrl = prev;
         resolvedMap.delete(key);
       }
       resolvedMap.set(key, blobUrl);
+      if (replacedUrl && replacedUrl.startsWith("blob:") && !isBlobReferenced(replacedUrl)) {
+        URL.revokeObjectURL(replacedUrl);
+      }
       while (resolvedMap.size > MAX_CACHE) {
         const oldestKey = resolvedMap.keys().next().value;
         const oldestUrl = resolvedMap.get(oldestKey);
@@ -1062,6 +1112,7 @@
             if (!ent.isIntersecting) continue;
             const el = ent.target;
             observer.unobserve(el);
+            observedEls.delete(el);
             const key = el.getAttribute("data-cover-url") || el.getAttribute("data-cover-bg") || "";
             const dramaId = el.getAttribute("data-drama-id") || "";
             const hi = el.getAttribute("data-cover-priority") === "1";
@@ -1095,7 +1146,8 @@
         const hi = el.getAttribute("data-cover-priority") === "1";
         if (hi || !obs) {
           enqueue(key, dramaId, hi, false);
-        } else {
+        } else if (!observedEls.has(el)) {
+          observedEls.add(el);
           obs.observe(el);
         }
       }

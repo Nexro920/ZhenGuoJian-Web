@@ -218,6 +218,9 @@ func (manager *nativeDownloads) finishConversion(id, result string) error {
 	record.Bytes, record.Total = info.Size(), info.Size()
 	if err := manager.saveLocked(); err != nil {
 		*record = previous
+		if renameErr := os.Rename(target, temporary); renameErr != nil {
+			_ = os.Remove(target)
+		}
 		return err
 	}
 	_ = os.RemoveAll(directory)

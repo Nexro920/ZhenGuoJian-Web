@@ -217,7 +217,11 @@ func (fs *localFileStore) writeToDir(dir, relPath string, value any) error {
 		_ = os.Remove(target + ".bak")
 		_ = os.Rename(target, target+".bak")
 	}
-	return os.Rename(tmp, target)
+	if err := os.Rename(tmp, target); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 func (fs *localFileStore) writeJSON(relPath string, value any) error {
@@ -596,6 +600,26 @@ func (ws *webStore) forceLoginEnabledLocked() bool {
 	return admin != nil && admin.protected()
 }
 
+func (ws *webStore) storeSessionLocked(token string, sess *browserSession) {
+	if token == "" || sess == nil {
+		return
+	}
+	if _, exists := ws.sessions[token]; !exists && len(ws.sessions) >= 512 {
+		oldestKey := ""
+		var oldestTime time.Time
+		for k, s := range ws.sessions {
+			if oldestKey == "" || s.updatedAt.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = s.updatedAt
+			}
+		}
+		if oldestKey != "" {
+			delete(ws.sessions, oldestKey)
+		}
+	}
+	ws.sessions[token] = sess
+}
+
 func (ws *webStore) resolveSessionLocked(token string) (*browserSession, *userProfile) {
 	now := time.Now()
 	for k, s := range ws.sessions {
@@ -621,9 +645,7 @@ func (ws *webStore) resolveSessionLocked(token string) (*browserSession, *userPr
 		unlocked:  unlocked,
 		updatedAt: now,
 	}
-	if token != "" && len(ws.sessions) < 512 {
-		ws.sessions[token] = sess
-	}
+	ws.storeSessionLocked(token, sess)
 	return sess, prof
 }
 
@@ -638,27 +660,6 @@ func (ws *webStore) sourceEnabledLocked(source string) bool {
 
 func (ws *webStore) allowsSourceLocked(sess *browserSession, prof *userProfile, source string) bool {
 	return sess.unlocked && isAvailableSourceID(source) && prof.allows(source) && ws.sourceEnabledLocked(source)
-}
-
-func (ws *webStore) checkPinLocked(prof userProfile, pin string) error {
-	if !prof.protected() {
-		return nil
-	}
-	now := time.Now()
-	if now.Before(ws.pinRetryTime) {
-		secs := max(1, int(ws.pinRetryTime.Sub(now).Seconds()+0.9))
-		return fmt.Errorf("尝试过多，请 %d 秒后再试", secs)
-	}
-	if !verifyProfilePin(prof, pin) {
-		ws.pinFailures++
-		if ws.pinFailures >= 5 {
-			delay := min(60, 1<<min(6, ws.pinFailures-4))
-			ws.pinRetryTime = now.Add(time.Duration(delay) * time.Second)
-		}
-		return errors.New("密码不正确")
-	}
-	ws.pinFailures = 0
-	return nil
 }
 
 func boolSetting(m map[string]any, key string, fallback bool) bool {
@@ -831,24 +832,72 @@ func (ws *webStore) authorizeAction(token, source string, needDownload, needAdmi
 
 func (ws *webStore) switchProfile(token, targetID, pin string) (map[string]any, error) {
 	ws.mu.Lock()
-	defer ws.mu.Unlock()
 	target := ws.findProfileLocked(targetID)
 	if target == nil {
+		ws.mu.Unlock()
 		return nil, errors.New("用户不存在")
 	}
-	if err := ws.checkPinLocked(*target, pin); err != nil {
-		return nil, err
+	prof := *target
+	if prof.protected() {
+		now := time.Now()
+		if now.Before(ws.pinRetryTime) {
+			secs := max(1, int(ws.pinRetryTime.Sub(now).Seconds()+0.9))
+			ws.mu.Unlock()
+			return nil, fmt.Errorf("尝试过多，请 %d 秒后再试", secs)
+		}
 	}
-	ws.defaultID = target.ID
-	if err := ws.saveUsersFileLocked(); err != nil {
-		return nil, err
+	ws.mu.Unlock()
+
+	pinOK := !prof.protected() || verifyProfilePin(prof, pin)
+
+	ws.mu.Lock()
+	for {
+		current := ws.findProfileLocked(targetID)
+		if current == nil {
+			ws.mu.Unlock()
+			return nil, errors.New("用户不存在")
+		}
+		if current.protected() {
+			now := time.Now()
+			if now.Before(ws.pinRetryTime) {
+				secs := max(1, int(ws.pinRetryTime.Sub(now).Seconds()+0.9))
+				ws.mu.Unlock()
+				return nil, fmt.Errorf("尝试过多，请 %d 秒后再试", secs)
+			}
+			if current.Salt != prof.Salt || current.PinHash != prof.PinHash {
+				prof = *current
+				ws.mu.Unlock()
+				pinOK = verifyProfilePin(prof, pin)
+				ws.mu.Lock()
+				continue
+			}
+			if !pinOK {
+				ws.pinFailures++
+				if ws.pinFailures >= 5 {
+					delay := min(60, 1<<min(6, ws.pinFailures-4))
+					ws.pinRetryTime = now.Add(time.Duration(delay) * time.Second)
+				}
+				ws.mu.Unlock()
+				return nil, errors.New("密码不正确")
+			}
+			ws.pinFailures = 0
+		}
+		prevDefault := ws.defaultID
+		ws.defaultID = current.ID
+		if err := ws.saveUsersFileLocked(); err != nil {
+			ws.defaultID = prevDefault
+			ws.mu.Unlock()
+			return nil, err
+		}
+		ws.storeSessionLocked(token, &browserSession{
+			profileID: current.ID,
+			unlocked:  true,
+			updatedAt: time.Now(),
+		})
+		snap := ws.stateSnapshotLocked(token)
+		ws.mu.Unlock()
+		return snap, nil
 	}
-	ws.sessions[token] = &browserSession{
-		profileID: target.ID,
-		unlocked:  true,
-		updatedAt: time.Now(),
-	}
-	return ws.stateSnapshotLocked(token), nil
 }
 
 func (ws *webStore) lockProfile(token string) map[string]any {
@@ -879,6 +928,17 @@ func (ws *webStore) saveProfile(token string, input struct {
 	Download bool     `json:"download"`
 	Pin      *string  `json:"pin"`
 }) (map[string]any, error) {
+	var derivedSalt, derivedHash string
+	if input.Pin != nil && *input.Pin != "" {
+		pin := *input.Pin
+		pinLen := utf8.RuneCountInString(pin)
+		if pinLen < 3 || pinLen > 32 {
+			return nil, errors.New("密码需要 3 至 32 个字符")
+		}
+		derivedSalt = randomHex16()
+		derivedHash = deriveProfilePin(pin, derivedSalt)
+	}
+
 	ws.mu.Lock()
 	defer ws.mu.Unlock()
 	sess, actor := ws.resolveSessionLocked(token)
@@ -895,7 +955,7 @@ func (ws *webStore) saveProfile(token string, input struct {
 		return nil, errors.New("用户名需要 1 至 40 个字符")
 	}
 	srcSet := map[string]bool{}
-	var cleanSources []string
+	cleanSources := []string{}
 	for _, s := range input.Sources {
 		if !isKnownSourceID(s) {
 			return nil, errors.New("站源无效")
@@ -926,12 +986,8 @@ func (ws *webStore) saveProfile(token string, input struct {
 			}
 			salt, hash = "", ""
 		} else {
-			pinLen := utf8.RuneCountInString(pin)
-			if pinLen < 3 || pinLen > 32 {
-				return nil, errors.New("密码需要 3 至 32 个字符")
-			}
-			salt = randomHex16()
-			hash = deriveProfilePin(pin, salt)
+			salt = derivedSalt
+			hash = derivedHash
 		}
 	}
 
@@ -964,6 +1020,13 @@ func (ws *webStore) saveProfile(token string, input struct {
 	if err := ws.saveUsersFileLocked(); err != nil {
 		ws.profiles = prev
 		return nil, err
+	}
+	if input.Pin != nil && *input.Pin != "" {
+		for sessTok, s := range ws.sessions {
+			if sessTok != token && s.profileID == targetID {
+				s.unlocked = false
+			}
+		}
 	}
 	if ws.libraries[targetID] == nil {
 		ws.libraries[targetID] = &userLibrary{
@@ -1002,11 +1065,15 @@ func (ws *webStore) deleteProfile(token, targetID string) (map[string]any, error
 			next = append(next, p)
 		}
 	}
+	prevProfiles := ws.profiles
+	prevDefault := ws.defaultID
 	if ws.defaultID == targetID {
 		ws.defaultID = "default"
 	}
 	ws.profiles = next
 	if err := ws.saveUsersFileLocked(); err != nil {
+		ws.profiles = prevProfiles
+		ws.defaultID = prevDefault
 		return nil, err
 	}
 	delete(ws.libraries, targetID)
@@ -1037,8 +1104,10 @@ func (ws *webStore) updateGlobalSettings(token string, patch map[string]any) (ma
 		if !ok {
 			return nil, errors.New("登录设置无效")
 		}
+		prevForce := ws.forceLogin
 		ws.forceLogin = &flBool
 		if err := ws.saveUsersFileLocked(); err != nil {
+			ws.forceLogin = prevForce
 			return nil, err
 		}
 	}
@@ -1227,7 +1296,7 @@ func (ws *webStore) deleteHistoryItems(token string, ids []string) (map[string]a
 		removeSet[id] = true
 	}
 	lib := ws.libraries[prof.ID]
-	var next []map[string]any
+	next := []map[string]any{}
 	for _, row := range lib.history {
 		dramaMap, _ := row["drama"].(map[string]any)
 		id, _ := dramaMap["id"].(string)
@@ -1268,7 +1337,7 @@ func (ws *webStore) toggleFollow(token string, drama map[string]any, follow bool
 		return nil, errors.New("剧集无效或站源不可用")
 	}
 	lib := ws.libraries[prof.ID]
-	var nextFavs []map[string]any
+	nextFavs := []map[string]any{}
 	for _, item := range lib.favorites {
 		itemID, _ := item["id"].(string)
 		if itemID != id {
@@ -1280,6 +1349,12 @@ func (ws *webStore) toggleFollow(token string, drama map[string]any, follow bool
 			return nil, errors.New("追剧数量已达上限")
 		}
 		nextFavs = append(nextFavs, drama)
+	}
+
+	if err := ws.files.writeJSON(fmt.Sprintf("users/%s/favorites.json", prof.ID), nextFavs); err != nil {
+		return nil, err
+	}
+	if follow {
 		eps := max(0, intFromAny(drama["episodes"]))
 		var readPtr *int
 		if eps > 0 {
@@ -1290,10 +1365,6 @@ func (ws *webStore) toggleFollow(token string, drama map[string]any, follow bool
 	} else {
 		delete(lib.followStates, id)
 		delete(lib.followChecks, id)
-	}
-
-	if err := ws.files.writeJSON(fmt.Sprintf("users/%s/favorites.json", prof.ID), nextFavs); err != nil {
-		return nil, err
 	}
 	_ = ws.files.writeJSON(fmt.Sprintf("users/%s/followStates.json", prof.ID), lib.followStates)
 	lib.favorites = nextFavs
@@ -1312,7 +1383,7 @@ func (ws *webStore) unfollowBatch(token string, ids []string) (map[string]any, e
 		removeSet[id] = true
 	}
 	lib := ws.libraries[prof.ID]
-	var nextFavs []map[string]any
+	nextFavs := []map[string]any{}
 	for _, item := range lib.favorites {
 		itemID, _ := item["id"].(string)
 		if !removeSet[itemID] {
@@ -1443,8 +1514,24 @@ func (ws *webStore) exportBackup(token string) ([]byte, error) {
 	libraries := map[string]any{}
 	for _, prof := range ws.profiles {
 		lib := ws.libraries[prof.ID]
+		if lib == nil {
+			lib = &userLibrary{
+				history:      []map[string]any{},
+				favorites:    []map[string]any{},
+				followStates: map[string]followStateRecord{},
+				settings:     map[string]any{},
+			}
+		}
+		hist := lib.history
+		if hist == nil {
+			hist = []map[string]any{}
+		}
+		favs := lib.favorites
+		if favs == nil {
+			favs = []map[string]any{}
+		}
 		favIDs := map[string]bool{}
-		for _, fav := range lib.favorites {
+		for _, fav := range favs {
 			if id, ok := fav["id"].(string); ok {
 				favIDs[id] = true
 			}
@@ -1469,8 +1556,8 @@ func (ws *webStore) exportBackup(token string) ([]byte, error) {
 			rs = []any{}
 		}
 		libraries[prof.ID] = map[string]any{
-			"history":             lib.history,
-			"favorites":           lib.favorites,
+			"history":             hist,
+			"favorites":           favs,
 			"followStates":        cleanStates,
 			"source":              src,
 			"playback":            pb,
@@ -1618,6 +1705,13 @@ func (ws *webStore) importBackup(token string, content []byte) (map[string]any, 
 }
 
 func (ws *webStore) checkFollowUpdatesNow(ctx context.Context, token string, maxItems int) (int, error) {
+	cloneDrama := func(src map[string]any) map[string]any {
+		cp := make(map[string]any, len(src))
+		for k, v := range src {
+			cp[k] = v
+		}
+		return cp
+	}
 	ws.mu.Lock()
 	var targets []map[string]any
 	if token != "" {
@@ -1633,7 +1727,7 @@ func (ws *webStore) checkFollowUpdatesNow(ctx context.Context, token string, max
 			if status == "finished" || status == "completed" || !ws.allowsSourceLocked(sess, prof, src) {
 				continue
 			}
-			targets = append(targets, fav)
+			targets = append(targets, cloneDrama(fav))
 		}
 	} else {
 		seen := map[string]bool{}
@@ -1646,7 +1740,7 @@ func (ws *webStore) checkFollowUpdatesNow(ctx context.Context, token string, max
 					continue
 				}
 				seen[id] = true
-				targets = append(targets, fav)
+				targets = append(targets, cloneDrama(fav))
 			}
 		}
 	}

@@ -154,8 +154,6 @@ func (engine *nativeEngine) moveDownloads(ctx context.Context, parent string) er
 		target = filepath.Join(filepath.Clean(resolved), "zhenguojian-downloads")
 	}
 	manager := engine.downloads
-	engine.mu.Lock()
-	defer engine.mu.Unlock()
 	manager.mu.Lock()
 	if manager.loadErr != nil {
 		manager.mu.Unlock()
@@ -182,6 +180,7 @@ func (engine *nativeEngine) moveDownloads(ctx context.Context, parent string) er
 		return errors.New("目标中已有应用下载目录，请选择空目录，避免覆盖文件")
 	}
 	manager.moving = true
+	source := manager.root
 	for id, job := range manager.jobs {
 		if job.State == "queued" || job.State == "downloading" {
 			job.State = "paused"
@@ -192,23 +191,30 @@ func (engine *nativeEngine) moveDownloads(ctx context.Context, parent string) er
 	}
 	saveErr := manager.saveLocked()
 	manager.mu.Unlock()
+
+	clearMoving := func() {
+		manager.mu.Lock()
+		manager.moving = false
+		manager.mu.Unlock()
+	}
+
 	manager.workers.Wait()
-	manager.mu.Lock()
-	defer manager.mu.Unlock()
-	defer func() { manager.moving = false }()
 	if saveErr != nil {
+		clearMoving()
 		return saveErr
 	}
-	source := manager.root
 	if err := os.Mkdir(target, 0700); err != nil {
+		clearMoving()
 		return errors.New("无法创建目标目录，请检查权限或选择其他位置")
 	}
 	if err := nativeCopyTree(ctx, source, target); err != nil {
 		_ = os.RemoveAll(target)
+		clearMoving()
 		return errors.New("文件迁移未完成，原文件已保留，请检查空间与目录权限")
 	}
 	if err := ctx.Err(); err != nil {
 		_ = os.RemoveAll(target)
+		clearMoving()
 		return err
 	}
 	location := filepath.Join(engine.directory, "download-location.json")
@@ -223,9 +229,13 @@ func (engine *nativeEngine) moveDownloads(ctx context.Context, parent string) er
 	}
 	if persistErr != nil {
 		_ = os.RemoveAll(target)
+		clearMoving()
 		return errors.New("保存下载目录失败，原文件已保留")
 	}
+	manager.mu.Lock()
 	manager.root = target
+	manager.moving = false
+	manager.mu.Unlock()
 	_ = os.RemoveAll(source)
 	return nil
 }

@@ -175,6 +175,7 @@ type nativeEngine struct {
 	catalogSaveError error
 	covers           *nativeCoverCache
 	stream           *nativeStreamServer
+	closed           bool
 	playbacks        map[string]nativePlaybackChoice
 	playbackMu       sync.Mutex
 	playbackSequence int64

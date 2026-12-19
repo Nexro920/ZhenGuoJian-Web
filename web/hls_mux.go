@@ -100,7 +100,7 @@ func hasDisguisedMediaHeader(data []byte) bool {
 }
 
 func stripDisguisedTSPrefix(data []byte) []byte {
-	if len(data) == 0 || data[0] == 0x47 {
+	if len(data) == 0 || (data[0] == 0x47 && !hasDisguisedMediaHeader(data)) {
 		return data
 	}
 	maxScan := min(len(data), 4096)
@@ -124,8 +124,29 @@ func stripDisguisedTSPrefix(data []byte) []byte {
 	return data
 }
 
+func resolveLocalHLSPath(baseDir, rawURI string) (string, error) {
+	cleaned := strings.TrimSpace(rawURI)
+	if cleaned == "" {
+		return "", errors.New("空的 HLS 资源路径")
+	}
+	if idx := strings.IndexAny(cleaned, "?#"); idx >= 0 {
+		cleaned = cleaned[:idx]
+	}
+	absBase, err := filepath.Abs(baseDir)
+	if err != nil {
+		return "", err
+	}
+	fullPath := filepath.Clean(filepath.Join(absBase, filepath.FromSlash(cleaned)))
+	rel, err := filepath.Rel(absBase, fullPath)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", errors.New("非法的 HLS 资源路径")
+	}
+	return fullPath, nil
+}
+
 func convertLocalHLSToMP4(playlistPath string, outputPath string) error {
-	dir := filepath.Dir(playlistPath)
+	rootDir := filepath.Dir(playlistPath)
+	dir := rootDir
 	rawPlaylist, err := os.ReadFile(playlistPath)
 	if err != nil {
 		return err
@@ -138,10 +159,15 @@ func convertLocalHLSToMP4(playlistPath string, outputPath string) error {
 				if uri == "" || strings.HasPrefix(uri, "#") {
 					continue
 				}
-				childBytes, childErr := os.ReadFile(filepath.Join(dir, filepath.FromSlash(uri)))
+				childPath, pathErr := resolveLocalHLSPath(dir, uri)
+				if pathErr != nil {
+					return pathErr
+				}
+				childBytes, childErr := os.ReadFile(childPath)
 				if childErr != nil {
 					return childErr
 				}
+				dir = filepath.Dir(childPath)
 				lines = strings.Split(strings.ReplaceAll(string(childBytes), "\r\n", "\n"), "\n")
 				break
 			}
@@ -179,7 +205,11 @@ func convertLocalHLSToMP4(playlistPath string, outputPath string) error {
 			if method != "AES-128" {
 				return errors.New("不支持的 HLS 加密算法")
 			}
-			keyBytes, keyErr := os.ReadFile(filepath.Join(dir, filepath.FromSlash(attrs["URI"])))
+			keyPath, pathErr := resolveLocalHLSPath(dir, attrs["URI"])
+			if pathErr != nil {
+				return errors.New("无法读取 HLS 密钥文件")
+			}
+			keyBytes, keyErr := os.ReadFile(keyPath)
 			if keyErr != nil || len(keyBytes) != 16 {
 				return errors.New("无法读取 HLS 密钥文件")
 			}
@@ -190,7 +220,11 @@ func convertLocalHLSToMP4(playlistPath string, outputPath string) error {
 		if strings.HasPrefix(text, "#EXT-X-MAP:") {
 			attrs := parseHLSAttrs(text)
 			if uri := attrs["URI"]; uri != "" {
-				rawMap, mapErr := os.ReadFile(filepath.Join(dir, filepath.FromSlash(uri)))
+				mapPath, pathErr := resolveLocalHLSPath(dir, uri)
+				if pathErr != nil {
+					return pathErr
+				}
+				rawMap, mapErr := os.ReadFile(mapPath)
 				if mapErr != nil {
 					return mapErr
 				}
@@ -207,7 +241,11 @@ func convertLocalHLSToMP4(playlistPath string, outputPath string) error {
 		if strings.HasPrefix(text, "#") {
 			continue
 		}
-		segRaw, segErr := os.ReadFile(filepath.Join(dir, filepath.FromSlash(text)))
+		segPath, pathErr := resolveLocalHLSPath(dir, text)
+		if pathErr != nil {
+			return pathErr
+		}
+		segRaw, segErr := os.ReadFile(segPath)
 		if segErr != nil {
 			return segErr
 		}
@@ -249,7 +287,11 @@ func convertLocalHLSToMP4(playlistPath string, outputPath string) error {
 			_ = os.Remove(tmp)
 			return err
 		}
-		return os.Rename(tmp, outputPath)
+		if err := os.Rename(tmp, outputPath); err != nil {
+			_ = os.Remove(tmp)
+			return err
+		}
+		return nil
 	}
 
 	return remuxMPEGTSDataToMP4(segments, outputPath)
@@ -287,7 +329,7 @@ func splitAnnexBNALUs(stream []byte) [][]byte {
 		if i+3 <= n && stream[i] == 0 && stream[i+1] == 0 && stream[i+2] == 1 {
 			if start >= 0 {
 				end := i
-				if end > start && stream[end-1] == 0 {
+				for end > start && stream[end-1] == 0 {
 					end--
 				}
 				if end > start {
@@ -301,6 +343,9 @@ func splitAnnexBNALUs(stream []byte) [][]byte {
 		if i+4 <= n && stream[i] == 0 && stream[i+1] == 0 && stream[i+2] == 0 && stream[i+3] == 1 {
 			if start >= 0 {
 				end := i
+				for end > start && stream[end-1] == 0 {
+					end--
+				}
 				if end > start {
 					nalus = append(nalus, stream[start:end])
 				}
@@ -727,7 +772,11 @@ func writeSimpleMP4(outputPath string, sps, pps []byte, video []tsVideoSample, a
 		_ = os.Remove(tmp)
 		return closeErr
 	}
-	return os.Rename(tmp, outputPath)
+	if err := os.Rename(tmp, outputPath); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 func buildVideoTrakBox(trackID uint32, width, height uint16, timescale, duration uint32, sps, pps []byte, deltas []uint32, ctts []int32, sync []uint32, sizes []uint32, chunkOffset uint64) []byte {
@@ -1010,5 +1059,9 @@ func copyPlainFile(src, dst string) error {
 		_ = os.Remove(tmp)
 		return closeErr
 	}
-	return os.Rename(tmp, dst)
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }

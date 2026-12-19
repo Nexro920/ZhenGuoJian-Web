@@ -44,7 +44,13 @@ func (worker *conversionWorker) run(ctx context.Context) {
 	ticker := time.NewTicker(1500 * time.Millisecond)
 	defer ticker.Stop()
 	for {
+		if ctx.Err() != nil {
+			return
+		}
 		worker.processPending(ctx)
+		if ctx.Err() != nil {
+			return
+		}
 		select {
 		case <-ctx.Done():
 			return
@@ -147,6 +153,7 @@ func runFFmpegConversion(ctx context.Context, ffmpegPath, inputPath, keyHex, out
 	cmdCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(cmdCtx, ffmpegPath, args...)
+	cmd.WaitDelay = 3 * time.Second
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		msg := strings.TrimSpace(string(out))
@@ -194,13 +201,14 @@ func (worker *conversionWorker) convertSingle(ctx context.Context, job rawJobIte
 		if ffmpeg != "" {
 			convErr = runFFmpegConversion(ctx, ffmpeg, inputPath, "", outputPath)
 		}
-		if ffmpeg == "" || convErr != nil {
+		if ctx.Err() == nil && (ffmpeg == "" || convErr != nil) {
 			convErr = copyPlainFile(inputPath, outputPath)
 		}
 	case ext == ".m3u8":
 		if ffmpeg != "" {
 			convErr = runFFmpegConversion(ctx, ffmpeg, inputPath, keyHex, outputPath)
-		} else {
+		}
+		if ctx.Err() == nil && (ffmpeg == "" || convErr != nil) {
 			convErr = convertLocalHLSToMP4(inputPath, outputPath)
 		}
 	default:
@@ -291,7 +299,11 @@ func inspectMP4Signature(filePath string) (mp4VideoSignature, error) {
 			if mErr != nil {
 				return mp4VideoSignature{}, mErr
 			}
-			for _, trak := range parseMP4Boxes(moov, 8, len(moov)) {
+			moovStart := 8
+			if len(moov) >= 16 && binary.BigEndian.Uint32(moov[0:4]) == 1 {
+				moovStart = 16
+			}
+			for _, trak := range parseMP4Boxes(moov, moovStart, len(moov)) {
 				if trak.boxType != "trak" {
 					continue
 				}
@@ -408,6 +420,7 @@ func mergeEpisodesToTempMP4(ctx context.Context, tempDir string, items []mergeIn
 		"-movflags", "+faststart",
 		outPath,
 	)
+	cmd.WaitDelay = 3 * time.Second
 	out, runErr := cmd.CombinedOutput()
 	if runErr != nil {
 		_ = os.Remove(outPath)

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"sort"
@@ -71,7 +72,7 @@ func parseMP4Boxes(data []byte, start, end int) []mp4Box {
 				return boxes
 			}
 			size64 := binary.BigEndian.Uint64(data[offset+8 : offset+16])
-			if size64 < 16 || uint64(offset)+size64 > uint64(end) {
+			if size64 < 16 || size64 > uint64(end-offset) {
 				return boxes
 			}
 			headerSize = 16
@@ -177,7 +178,11 @@ func parseAndUnwrapSTSD(data []byte, stsd mp4Box) (cencTrackConfig, bool) {
 							continue
 						}
 						cfg.isProtected = tp[6] != 0
-						cfg.perSampleIVSize = int(tp[7])
+						ivSize := int(tp[7])
+						if ivSize > 16 {
+							continue
+						}
+						cfg.perSampleIVSize = ivSize
 						if cfg.isProtected && cfg.perSampleIVSize == 0 && len(tp) >= 25 {
 							ivLen := int(tp[24])
 							if len(tp) >= 25+ivLen && (ivLen == 8 || ivLen == 16) {
@@ -312,6 +317,9 @@ func expandSampleIV(cfg cencTrackConfig, rawIV []byte) [16]byte {
 		copy(iv16[:cfg.constIVSize], cfg.constIV[:cfg.constIVSize])
 		return iv16
 	}
+	if len(rawIV) > 16 {
+		rawIV = rawIV[:16]
+	}
 	copy(iv16[:len(rawIV)], rawIV)
 	return iv16
 }
@@ -404,6 +412,13 @@ func parseSAIZAndSAIO(fullFile []byte, moovData []byte, moovStart int64, saiz, s
 	}
 	entryCount := int(binary.BigEndian.Uint32(op[oPos : oPos+4]))
 	oPos += 4
+	entrySize := 4
+	if oVersion != 0 {
+		entrySize = 8
+	}
+	if entryCount < 0 || entryCount > (len(op)-oPos)/entrySize {
+		return nil, false
+	}
 	auxOffsets := make([]int64, entryCount)
 	for i := 0; i < entryCount; i++ {
 		if oVersion == 0 {
@@ -472,6 +487,9 @@ func parseSAIZAndSAIO(fullFile []byte, moovData []byte, moovStart int64, saiz, s
 		for c, indices := range chunkSamples {
 			cursor := auxOffsets[c]
 			for _, idx := range indices {
+				if idx < 0 || idx >= len(infoSizes) {
+					return nil, false
+				}
 				item, ok := readRecord(cursor, infoSizes[idx])
 				if !ok {
 					return nil, false
@@ -508,7 +526,11 @@ func processMOOVBox(moovData []byte, moovFileOffset int64, fullFile []byte) ([]c
 	hasMVEX := false
 	var mvexBox mp4Box
 
-	for _, child := range parseMP4Boxes(moovData, 8, len(moovData)) {
+	moovStart := 8
+	if len(moovData) >= 16 && binary.BigEndian.Uint32(moovData[0:4]) == 1 {
+		moovStart = 16
+	}
+	for _, child := range parseMP4Boxes(moovData, moovStart, len(moovData)) {
 		switch child.boxType {
 		case "pssh":
 			turnBoxIntoFree(moovData, child)
@@ -735,6 +757,9 @@ func processMOOFFragments(fileData []byte, tracks map[uint32]*cencTrackConfig, b
 					}
 					flags := uint32(tp[1])<<16 | uint32(tp[2])<<8 | uint32(tp[3])
 					count := int(binary.BigEndian.Uint32(tp[4:8]))
+					if count < 0 || count > 2000000 {
+						continue
+					}
 					pos := 8
 					if (flags&0x01) != 0 && pos+4 <= len(tp) {
 						dataOffset := int32(binary.BigEndian.Uint32(tp[pos : pos+4]))
@@ -744,8 +769,30 @@ func processMOOFFragments(fileData []byte, tracks map[uint32]*cencTrackConfig, b
 					if (flags & 0x04) != 0 {
 						pos += 4
 					}
+					recSize := 0
+					if (flags & 0x100) != 0 {
+						recSize += 4
+					}
+					if (flags & 0x200) != 0 {
+						recSize += 4
+					}
+					if (flags & 0x400) != 0 {
+						recSize += 4
+					}
+					if (flags & 0x800) != 0 {
+						recSize += 4
+					}
+					if recSize > 0 && count > (len(tp)-pos)/recSize {
+						count = (len(tp) - pos) / recSize
+						if count < 0 {
+							count = 0
+						}
+					}
 					var indices []int
 					for s := 0; s < count; s++ {
+						if pos+recSize > len(tp) {
+							break
+						}
 						if (flags & 0x100) != 0 {
 							pos += 4
 						}
@@ -855,7 +902,11 @@ func decryptCENCFile(inputPath string, keyHex string, outputPath string) error {
 		_ = os.Remove(tmp)
 		return err
 	}
-	return os.Rename(tmp, outputPath)
+	if err := os.Rename(tmp, outputPath); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 type cencStreamMetadata struct {
@@ -874,6 +925,8 @@ type cencStreamMetadata struct {
 
 type cencStreamManager struct {
 	mu       sync.Mutex
+	ctx      context.Context
+	cancel   context.CancelFunc
 	client   *http.Client
 	keys     map[string][]byte
 	metadata map[string]*cencStreamMetadata
@@ -881,11 +934,31 @@ type cencStreamManager struct {
 }
 
 func newCENCStreamManager() *cencStreamManager {
+	ctx, cancel := context.WithCancel(context.Background())
 	return &cencStreamManager{
-		client:   &http.Client{Timeout: 0, Transport: &http.Transport{Proxy: nil}},
+		ctx:    ctx,
+		cancel: cancel,
+		client: &http.Client{
+			Timeout: 0,
+			Transport: &http.Transport{
+				Proxy:               nil,
+				MaxIdleConns:        64,
+				MaxIdleConnsPerHost: 32,
+				IdleConnTimeout:     60 * time.Second,
+			},
+		},
 		keys:     map[string][]byte{},
 		metadata: map[string]*cencStreamMetadata{},
 		inflight: map[string]chan struct{}{},
+	}
+}
+
+func (manager *cencStreamManager) close() {
+	if manager.cancel != nil {
+		manager.cancel()
+	}
+	if manager.client != nil {
+		manager.client.CloseIdleConnections()
 	}
 }
 
@@ -949,13 +1022,23 @@ func (manager *cencStreamManager) warmMetadata(cacheKey, upstreamURL string) {
 	}
 	manager.mu.Unlock()
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		parent := manager.ctx
+		if parent == nil {
+			parent = context.Background()
+		}
+		ctx, cancel := context.WithTimeout(parent, 12*time.Second)
 		defer cancel()
 		_, _ = manager.loadMetadata(ctx, cacheKey, upstreamURL, key)
 	}()
 }
 
 func (manager *cencStreamManager) loadMetadata(ctx context.Context, cacheKey, upstreamURL string, key []byte) (*cencStreamMetadata, error) {
+	streamToken := cacheKey
+	if idx := strings.IndexByte(cacheKey, '/'); idx >= 0 {
+		streamToken = cacheKey[:idx]
+	}
+	var ownedWait chan struct{}
+	var wasRegistered bool
 	for {
 		manager.mu.Lock()
 		if meta := manager.metadata[cacheKey]; meta != nil {
@@ -967,6 +1050,8 @@ func (manager *cencStreamManager) loadMetadata(ctx context.Context, cacheKey, up
 		if wait == nil {
 			wait = make(chan struct{})
 			manager.inflight[cacheKey] = wait
+			ownedWait = wait
+			wasRegistered = manager.keys[streamToken] != nil
 			manager.mu.Unlock()
 			break
 		}
@@ -978,30 +1063,37 @@ func (manager *cencStreamManager) loadMetadata(ctx context.Context, cacheKey, up
 		}
 	}
 
-	meta, err := manager.probeUpstreamMP4(ctx, upstreamURL, key)
-	manager.mu.Lock()
-	if err == nil && meta != nil {
-		for k, old := range manager.metadata {
-			if time.Since(old.lastUsed) > 15*time.Minute {
-				delete(manager.metadata, k)
-			}
-		}
-		if len(manager.metadata) >= 8 {
-			oldestKey := ""
+	var meta *cencStreamMetadata
+	var err error
+	defer func() {
+		manager.mu.Lock()
+		stillValid := !wasRegistered || manager.keys[streamToken] != nil
+		if err == nil && meta != nil && stillValid {
 			for k, old := range manager.metadata {
-				if oldestKey == "" || old.lastUsed.Before(manager.metadata[oldestKey].lastUsed) {
-					oldestKey = k
+				if time.Since(old.lastUsed) > 15*time.Minute {
+					delete(manager.metadata, k)
 				}
 			}
-			delete(manager.metadata, oldestKey)
+			if len(manager.metadata) >= 8 {
+				oldestKey := ""
+				for k, old := range manager.metadata {
+					if oldestKey == "" || old.lastUsed.Before(manager.metadata[oldestKey].lastUsed) {
+						oldestKey = k
+					}
+				}
+				delete(manager.metadata, oldestKey)
+			}
+			meta.lastUsed = time.Now()
+			manager.metadata[cacheKey] = meta
 		}
-		meta.lastUsed = time.Now()
-		manager.metadata[cacheKey] = meta
-	}
-	wait := manager.inflight[cacheKey]
-	delete(manager.inflight, cacheKey)
-	close(wait)
-	manager.mu.Unlock()
+		if manager.inflight[cacheKey] == ownedWait {
+			delete(manager.inflight, cacheKey)
+		}
+		close(ownedWait)
+		manager.mu.Unlock()
+	}()
+
+	meta, err = manager.probeUpstreamMP4(ctx, upstreamURL, key)
 	return meta, err
 }
 
@@ -1039,19 +1131,17 @@ func (manager *cencStreamManager) fetchRangeBytes(ctx context.Context, upstreamU
 	if end >= start {
 		limit = end - start + 1
 	}
+	if resp.StatusCode == http.StatusOK && start > 0 {
+		if n, skipErr := io.CopyN(io.Discard, resp.Body, start); skipErr != nil || n < start {
+			return nil, total, errors.New("上游媒体字节范围不足")
+		}
+	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, limit))
 	if err != nil {
 		return nil, 0, err
 	}
-	if resp.StatusCode == http.StatusOK && int64(len(body)) > start {
-		if total == 0 {
-			total = int64(len(body))
-		}
-		sliceEnd := int64(len(body))
-		if end >= start && end+1 < sliceEnd {
-			sliceEnd = end + 1
-		}
-		return body[start:sliceEnd], total, nil
+	if resp.StatusCode == http.StatusOK && total == 0 {
+		total = start + int64(len(body))
 	}
 	return body, total, nil
 }
@@ -1095,7 +1185,11 @@ func (manager *cencStreamManager) probeUpstreamMP4(ctx context.Context, upstream
 			if len(hdr) < 16 {
 				break
 			}
-			boxSize = int64(binary.BigEndian.Uint64(hdr[8:16]))
+			u64 := binary.BigEndian.Uint64(hdr[8:16])
+			if u64 < 16 || u64 > uint64(math.MaxInt64-cursor) {
+				break
+			}
+			boxSize = int64(u64)
 		case 0:
 			if totalSize > cursor {
 				boxSize = totalSize - cursor
@@ -1103,7 +1197,7 @@ func (manager *cencStreamManager) probeUpstreamMP4(ctx context.Context, upstream
 		default:
 			boxSize = int64(sz32)
 		}
-		if boxSize < 8 {
+		if boxSize < 8 || boxSize > math.MaxInt64-cursor {
 			break
 		}
 		if bType == "moov" {
@@ -1401,7 +1495,7 @@ func (manager *cencStreamManager) serveDecrypted(writer http.ResponseWriter, req
 		if pos+readLen > reqEnd+1 {
 			readLen = reqEnd + 1 - pos
 		}
-		if readLen <= 0 {
+		if readLen <= 0 || readLen > 64<<20 {
 			break
 		}
 		if int64(cap(sampleBuf)) < readLen {

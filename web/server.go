@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"mime"
 	"net/http"
 	"net/url"
@@ -39,26 +40,28 @@ type cachedPlaybackPlan struct {
 }
 
 type webAppServer struct {
-	version         string
-	disableImages   bool
-	uiOverrideDir   string
-	tempDir         string
-	store           *webStore
-	diary           *webDiary
-	cenc            *cencStreamManager
-	heicCompat      *heicCompatManager
-	converter       *conversionWorker
-	streamClient    *http.Client
-	planMu          sync.Mutex
-	plans           map[string]cachedPlaybackPlan
-	encryptedHLS    map[string]time.Time
-	coverMu         sync.Mutex
-	knownCovers     map[string]string
-	transcodeMu     sync.Mutex
-	transcodeActive map[string]transcodeSessionEntry
-	transcodeSlots  chan struct{}
-	sourceProbeFunc func(ctx context.Context, sourceID string) sourceCheckResult
-	rpcSeq          atomic.Int64
+	version          string
+	disableImages    bool
+	uiOverrideDir    string
+	tempDir          string
+	store            *webStore
+	diary            *webDiary
+	cenc             *cencStreamManager
+	heicCompat       *heicCompatManager
+	converter        *conversionWorker
+	streamClient     *http.Client
+	planMu           sync.Mutex
+	plans            map[string]cachedPlaybackPlan
+	encryptedHLS     map[string]time.Time
+	coverMu          sync.Mutex
+	knownCovers      map[string]string
+	transcodeMu      sync.Mutex
+	transcodeActive  map[string]transcodeSessionEntry
+	transcodeSlots   chan struct{}
+	transcodeExec    func(ctx context.Context, ffmpeg string, args []string, stdout io.Writer, stderr io.Writer) error
+	sourceProbeFunc  func(ctx context.Context, sourceID string) sourceCheckResult
+	streamOriginFunc func() string
+	rpcSeq           atomic.Int64
 }
 
 type transcodeSessionEntry struct {
@@ -78,16 +81,24 @@ type sourceCheckResult struct {
 func newWebAppServer(version string, disableImages bool, uiOverrideDir, tempDir string, store *webStore, diary *webDiary) *webAppServer {
 	cenc := newCENCStreamManager()
 	srv := &webAppServer{
-		version:         version,
-		disableImages:   disableImages,
-		uiOverrideDir:   uiOverrideDir,
-		tempDir:         tempDir,
-		store:           store,
-		diary:           diary,
-		cenc:            cenc,
-		heicCompat:      newHEICCompatManager(filepath.Dir(tempDir)),
-		converter:       newConversionWorker(diary),
-		streamClient:    &http.Client{Timeout: 0, Transport: &http.Transport{Proxy: nil}},
+		version:       version,
+		disableImages: disableImages,
+		uiOverrideDir: uiOverrideDir,
+		tempDir:       tempDir,
+		store:         store,
+		diary:         diary,
+		cenc:          cenc,
+		heicCompat:    newHEICCompatManager(filepath.Dir(tempDir)),
+		converter:     newConversionWorker(diary),
+		streamClient: &http.Client{
+			Timeout: 0,
+			Transport: &http.Transport{
+				Proxy:               nil,
+				MaxIdleConns:        64,
+				MaxIdleConnsPerHost: 32,
+				IdleConnTimeout:     60 * time.Second,
+			},
+		},
 		plans:           map[string]cachedPlaybackPlan{},
 		encryptedHLS:    map[string]time.Time{},
 		knownCovers:     map[string]string{},
@@ -280,9 +291,49 @@ func (srv *webAppServer) dropCachedPlan(session string) cachedPlaybackPlan {
 	}
 	srv.planMu.Unlock()
 	if ok && plan.streamToken != "" {
+		srv.cancelTranscodeSession(plan.streamToken)
 		srv.cenc.releaseToken(plan.streamToken)
 	}
 	return plan
+}
+
+func (srv *webAppServer) cancelTranscodeSession(streamToken string) {
+	if streamToken == "" {
+		return
+	}
+	srv.transcodeMu.Lock()
+	prev, ok := srv.transcodeActive[streamToken]
+	if ok {
+		delete(srv.transcodeActive, streamToken)
+	}
+	srv.transcodeMu.Unlock()
+	if ok && prev.cancel != nil {
+		prev.cancel()
+	}
+}
+
+func (srv *webAppServer) close() {
+	srv.transcodeMu.Lock()
+	cancels := make([]context.CancelFunc, 0, len(srv.transcodeActive))
+	for token, entry := range srv.transcodeActive {
+		if entry.cancel != nil {
+			cancels = append(cancels, entry.cancel)
+		}
+		delete(srv.transcodeActive, token)
+	}
+	srv.transcodeMu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
+	if srv.heicCompat != nil {
+		srv.heicCompat.close()
+	}
+	if srv.cenc != nil {
+		srv.cenc.close()
+	}
+	if srv.streamClient != nil {
+		srv.streamClient.CloseIdleConnections()
+	}
 }
 
 func (srv *webAppServer) rewritePlanForBrowser(planMap map[string]any, dramaID string, episodeIndex int) {
@@ -310,7 +361,12 @@ func (srv *webAppServer) rewritePlanForBrowser(planMap map[string]any, dramaID s
 		return
 	}
 
-	origin := core.StreamServerOrigin()
+	origin := ""
+	if srv.streamOriginFunc != nil {
+		origin = srv.streamOriginFunc()
+	} else {
+		origin = core.StreamServerOrigin()
+	}
 	if origin != "" && strings.HasPrefix(rawURL, origin+"/") {
 		rel := strings.TrimPrefix(rawURL, origin+"/")
 		parts := strings.SplitN(rel, "/", 2)
@@ -350,14 +406,14 @@ func (srv *webAppServer) handleRPC(writer http.ResponseWriter, request *http.Req
 		return
 	}
 	action, _ := input["action"].(string)
-	if action == "" || action == "initialize" || action == "beginConversion" || action == "finishConversion" {
+	if action == "" || action == "initialize" || action == "beginConversion" || action == "finishConversion" || action == "cover" || action == "prepareCover" {
 		writeAPIError(writer, http.StatusBadRequest, errors.New("不支持的操作"))
 		return
 	}
 
-	unrestricted := action == "release" || action == "cancelPlayback" || action == "cancelRead" || action == "hongguoDevices"
+	unrestricted := action == "release" || action == "cancelRead"
 	if !unrestricted {
-		needAdmin := action == "resourceSettings" || action == "saveResourceSettings" || action == "moveDownloads"
+		needAdmin := action == "resourceSettings" || action == "saveResourceSettings" || action == "moveDownloads" || action == "updateSystemProxy"
 		needDownload := action == "downloads" || action == "enqueueDownloads" || action == "controlDownloads" ||
 			action == "controlDownloadBatch" || action == "localPlayback" || action == "storage" ||
 			action == "downloadDirectory" || action == "moveDownloads" || action == "workLease"
@@ -373,6 +429,13 @@ func (srv *webAppServer) handleRPC(writer http.ResponseWriter, request *http.Req
 		case "detail", "metadata", "followCheck", "resolve", "preload", "enqueueDownloads", "localPlayback":
 			if dm, ok := input["drama"].(map[string]any); ok {
 				targetSource, _ = dm["source"].(string)
+				if strings.TrimSpace(targetSource) == "" {
+					if id, _ := dm["id"].(string); id != "" {
+						if prefix, _, hasColon := strings.Cut(id, ":"); hasColon {
+							targetSource = strings.TrimSpace(prefix)
+						}
+					}
+				}
 			}
 		}
 		if err := srv.store.authorizeAction(token, targetSource, needDownload, needAdmin); err != nil {
@@ -397,16 +460,19 @@ func (srv *webAppServer) handleRPC(writer http.ResponseWriter, request *http.Req
 			sessRaw = action
 		}
 		if sessRaw != "" {
-			prefix := token
+			sanitizeReadPart := func(s string) string {
+				return strings.Map(func(r rune) rune {
+					if (r >= '0' && r <= '9') || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || strings.ContainsRune("-_:.", r) {
+						return r
+					}
+					return '_'
+				}, s)
+			}
+			prefix := sanitizeReadPart(token)
 			if len(prefix) > 12 {
 				prefix = prefix[:12]
 			}
-			cleanScope := strings.Map(func(r rune) rune {
-				if (r >= '0' && r <= '9') || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || strings.ContainsRune("-_:.", r) {
-					return r
-				}
-				return '_'
-			}, sessRaw)
+			cleanScope := sanitizeReadPart(sessRaw)
 			if len(cleanScope) > 96 {
 				cleanScope = cleanScope[:96]
 			}
@@ -774,7 +840,12 @@ func (srv *webAppServer) handleStream(writer http.ResponseWriter, request *http.
 		writer.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	origin := core.StreamServerOrigin()
+	origin := ""
+	if srv.streamOriginFunc != nil {
+		origin = srv.streamOriginFunc()
+	} else {
+		origin = core.StreamServerOrigin()
+	}
 	if origin == "" {
 		http.Error(writer, "播放流尚未初始化", http.StatusGone)
 		return
@@ -877,7 +948,7 @@ func buildH264TranscodeArgs(inputSource string, decryptionKey []byte, startRaw s
 	if isHLS {
 		args = append(args, "-allowed_extensions", "ALL", "-extension_picky", "0")
 	}
-	if startSec, sErr := strconv.ParseFloat(startRaw, 64); sErr == nil && startSec > 0.5 {
+	if startSec, sErr := strconv.ParseFloat(startRaw, 64); sErr == nil && !math.IsNaN(startSec) && !math.IsInf(startSec, 0) && startSec > 0.5 && startSec < 86400 {
 		args = append(args, "-ss", fmt.Sprintf("%.2f", startSec))
 	}
 	args = append(args,
@@ -927,9 +998,62 @@ func (srv *webAppServer) beginTranscodeSession(streamToken string, parent contex
 	}
 }
 
+type limitedBuffer struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (l *limitedBuffer) Write(p []byte) (int, error) {
+	origLen := len(p)
+	if l.max > 0 {
+		rem := l.max - l.buf.Len()
+		if rem <= 0 {
+			return origLen, nil
+		}
+		if len(p) > rem {
+			p = p[:rem]
+		}
+	}
+	_, _ = l.buf.Write(p)
+	return origLen, nil
+}
+
+func (l *limitedBuffer) String() string {
+	return l.buf.String()
+}
+
+func defaultTranscodeExec(ctx context.Context, ffmpeg string, args []string, stdout io.Writer, stderr io.Writer) error {
+	cmd := exec.CommandContext(ctx, ffmpeg, args...)
+	cmd.WaitDelay = 3 * time.Second
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	return cmd.Run()
+}
+
+type trackingResponseWriter struct {
+	http.ResponseWriter
+	wroteHeader bool
+}
+
+func (tw *trackingResponseWriter) WriteHeader(code int) {
+	tw.wroteHeader = true
+	tw.ResponseWriter.WriteHeader(code)
+}
+
+func (tw *trackingResponseWriter) Write(p []byte) (int, error) {
+	tw.wroteHeader = true
+	return tw.ResponseWriter.Write(p)
+}
+
+func (tw *trackingResponseWriter) Flush() {
+	if fl, ok := tw.ResponseWriter.(http.Flusher); ok {
+		fl.Flush()
+	}
+}
+
 func (srv *webAppServer) serveH264Transcode(writer http.ResponseWriter, request *http.Request, streamToken, inputSource string, decryptionKey []byte, startRaw string, isHLS bool) {
 	ffmpeg := findFFmpegBinary()
-	if ffmpeg == "" {
+	if ffmpeg == "" && srv.transcodeExec == nil {
 		http.Error(writer, "当前环境未安装 FFmpeg，无法进行实时兼容转码", http.StatusNotImplemented)
 		return
 	}
@@ -948,35 +1072,49 @@ func (srv *webAppServer) serveH264Transcode(writer http.ResponseWriter, request 
 		case srv.transcodeSlots <- struct{}{}:
 			defer func() { <-srv.transcodeSlots }()
 		case <-txCtx.Done():
+			http.Error(writer, "转码请求已取消", http.StatusServiceUnavailable)
 			return
 		}
 	}
 
 	writer.Header().Set("Content-Type", "video/mp4")
 	writer.Header().Set("Cache-Control", "no-store")
+	tw := &trackingResponseWriter{ResponseWriter: writer}
 	args := buildH264TranscodeArgs(inputSource, decryptionKey, startRaw, isHLS)
-	var errBuf bytes.Buffer
-	cmd := exec.CommandContext(txCtx, ffmpeg, args...)
-	cmd.Stdout = writer
-	cmd.Stderr = &errBuf
-	if err := cmd.Run(); err != nil && txCtx.Err() == nil {
-		msg := strings.TrimSpace(errBuf.String())
-		if msg == "" {
-			msg = err.Error()
-		}
-		if srv.diary != nil {
-			srv.diary.add("[转码] FFmpeg H.264 转码失败：" + msg)
+	errBuf := &limitedBuffer{max: 8 << 10}
+	runner := srv.transcodeExec
+	if runner == nil {
+		runner = defaultTranscodeExec
+	}
+	if err := runner(txCtx, ffmpeg, args, tw, errBuf); err != nil {
+		if txCtx.Err() == nil {
+			msg := strings.TrimSpace(errBuf.String())
+			if msg == "" {
+				msg = err.Error()
+			}
+			if srv.diary != nil {
+				srv.diary.add("[转码] FFmpeg H.264 转码失败：" + msg)
+			}
+			if !tw.wroteHeader {
+				writer.Header().Del("Content-Type")
+				http.Error(writer, "实时兼容转码失败", http.StatusBadGateway)
+			}
+		} else if !tw.wroteHeader {
+			writer.Header().Del("Content-Type")
+			http.Error(writer, "转码请求已取消", http.StatusServiceUnavailable)
 		}
 	}
 }
 
 func (srv *webAppServer) defaultSourceProbe(ctx context.Context, sourceID string) sourceCheckResult {
 	start := time.Now()
-	session := fmt.Sprintf("probe:%s:%d", sourceID, srv.rpcSeq.Add(1))
+	session := "probe:" + sourceID
+	seq := srv.rpcSeq.Add(1)
 	payload := map[string]any{
-		"page":    1,
-		"force":   true,
-		"session": session,
+		"page":     1,
+		"force":    true,
+		"session":  session,
+		"sequence": seq,
 	}
 	if sourceID == "hongguo" {
 		payload["action"] = "recommendations"
@@ -999,7 +1137,11 @@ func (srv *webAppServer) defaultSourceProbe(ctx context.Context, sourceID string
 	case out := <-ch:
 		rawResp = out.raw
 	case <-ctx.Done():
-		cancelBytes, _ := json.Marshal(map[string]any{"action": "cancelRead", "session": session})
+		cancelBytes, _ := json.Marshal(map[string]any{
+			"action":   "cancelRead",
+			"session":  session,
+			"sequence": srv.rpcSeq.Add(1),
+		})
 		_ = core.NativeRequest(string(cancelBytes))
 		return sourceCheckResult{
 			ID:        sourceID,
@@ -1064,8 +1206,16 @@ func (srv *webAppServer) handleSourcesCheck(writer http.ResponseWriter, request 
 			writeAPIError(writer, http.StatusBadRequest, errors.New("未知站源"))
 			return
 		}
+		if err := srv.store.authorizeAction(token, reqID, false, false); err != nil {
+			writeAPIError(writer, http.StatusForbidden, err)
+			return
+		}
 	} else {
-		targets = known
+		for _, s := range known {
+			if srv.store.authorizeAction(token, s.ID, false, false) == nil {
+				targets = append(targets, s)
+			}
+		}
 	}
 
 	probeFn := srv.sourceProbeFunc

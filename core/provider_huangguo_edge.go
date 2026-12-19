@@ -218,7 +218,8 @@ func (d *Downloader) huangguoEdgeOpenSession(ctx context.Context, base, scope st
 		return nil, err
 	}
 	endpoint := huangguoEdgeEndpoint(base, scope)
-	rawResp, err := d.fetchProviderRequest(ctx, endpoint, strings.TrimRight(base, "/")+"/", helloReq)
+	pinnedCtx := context.WithValue(ctx, providerSingleHostKey{}, true)
+	rawResp, err := d.fetchProviderRequest(pinnedCtx, endpoint, strings.TrimRight(base, "/")+"/", helloReq)
 	if err != nil {
 		return nil, err
 	}
@@ -333,7 +334,8 @@ func (d *Downloader) huangguoEdgeCall(ctx context.Context, base, method, path st
 			return nil, err
 		}
 		endpoint := huangguoEdgeEndpoint(base, scope)
-		rawResp, err := d.fetchProviderRequest(ctx, endpoint, strings.TrimRight(base, "/")+"/", envelope)
+		pinnedCtx := context.WithValue(ctx, providerSingleHostKey{}, true)
+		rawResp, err := d.fetchProviderRequest(pinnedCtx, endpoint, strings.TrimRight(base, "/")+"/", envelope)
 		if err != nil {
 			d.huangguoEdgeInvalidateSession(base, scope, session)
 			if ctx.Err() != nil {

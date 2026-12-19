@@ -142,6 +142,21 @@ func (stream *nativeStreamServer) nativeRelease(token string) {
 	stream.mu.Unlock()
 }
 
+func (stream *nativeStreamServer) close() {
+	stream.mu.Lock()
+	for token, session := range stream.sessions {
+		if session != nil && session.cancel != nil {
+			session.cancel()
+		}
+		delete(stream.sessions, token)
+	}
+	srv := stream.server
+	stream.mu.Unlock()
+	if srv != nil {
+		_ = srv.Close()
+	}
+}
+
 func (stream *nativeStreamServer) nativeAsset(token string, session *nativeStreamSession, asset nativeStreamAsset) string {
 	digest := sha256.Sum256([]byte(asset.address + "\x00" + asset.contentType))
 	extension := ".ts"

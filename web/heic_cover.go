@@ -32,21 +32,35 @@ type heicUploadGrant struct {
 }
 
 type heicCompatManager struct {
-	dir       string
-	slots     chan struct{}
-	mu        sync.Mutex
-	inflight  map[string]*heicConvertCall
-	grants    map[string]heicUploadGrant
-	pruning   bool
-	lastPrune time.Time
+	dir         string
+	ctx         context.Context
+	cancel      context.CancelFunc
+	slots       chan struct{}
+	convertFunc func(ctx context.Context, ffmpegBin string, rawDrama []byte, compatKey string) (string, error)
+	mu          sync.Mutex
+	inflight    map[string]*heicConvertCall
+	grants      map[string]heicUploadGrant
+	pruning     bool
+	lastPrune   time.Time
 }
 
 func newHEICCompatManager(dataDir string) *heicCompatManager {
-	return &heicCompatManager{
+	ctx, cancel := context.WithCancel(context.Background())
+	m := &heicCompatManager{
 		dir:      filepath.Join(dataDir, "covers-v1", "compatible-web-v1"),
+		ctx:      ctx,
+		cancel:   cancel,
 		slots:    make(chan struct{}, 3),
 		inflight: map[string]*heicConvertCall{},
 		grants:   map[string]heicUploadGrant{},
+	}
+	m.convertFunc = m.execFFmpeg
+	return m
+}
+
+func (m *heicCompatManager) close() {
+	if m.cancel != nil {
+		m.cancel()
 	}
 }
 
@@ -89,8 +103,10 @@ func (m *heicCompatManager) lookup(compatKey string) (string, bool) {
 	if !isValidJPEGFile(p) {
 		return "", false
 	}
-	now := time.Now()
-	_ = os.Chtimes(p, now, now)
+	if info, err := os.Stat(p); err == nil && time.Since(info.ModTime()) > 12*time.Hour {
+		now := time.Now()
+		_ = os.Chtimes(p, now, now)
+	}
 	return p, true
 }
 
@@ -197,26 +213,37 @@ func (m *heicCompatManager) convertWithFFmpeg(ctx context.Context, ffmpegBin str
 }
 
 func (m *heicCompatManager) runFFmpegConvert(ffmpegBin string, rawDrama []byte, compatKey string, call *heicConvertCall) {
-	workCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	parent := m.ctx
+	if parent == nil {
+		parent = context.Background()
+	}
+	workCtx, cancel := context.WithTimeout(parent, 15*time.Second)
 	defer cancel()
 
 	var outPath string
 	var convErr error
+	defer func() {
+		m.mu.Lock()
+		call.path = outPath
+		call.err = convErr
+		if m.inflight[compatKey] == call {
+			delete(m.inflight, compatKey)
+		}
+		close(call.done)
+		m.mu.Unlock()
+	}()
 
+	fn := m.convertFunc
+	if fn == nil {
+		fn = m.execFFmpeg
+	}
 	select {
 	case m.slots <- struct{}{}:
-		outPath, convErr = m.execFFmpeg(workCtx, ffmpegBin, rawDrama, compatKey)
-		<-m.slots
+		defer func() { <-m.slots }()
+		outPath, convErr = fn(workCtx, ffmpegBin, rawDrama, compatKey)
 	case <-workCtx.Done():
 		convErr = workCtx.Err()
 	}
-
-	m.mu.Lock()
-	call.path = outPath
-	call.err = convErr
-	delete(m.inflight, compatKey)
-	close(call.done)
-	m.mu.Unlock()
 }
 
 func (m *heicCompatManager) execFFmpeg(ctx context.Context, ffmpegBin string, rawDrama []byte, compatKey string) (string, error) {
@@ -273,6 +300,7 @@ func (m *heicCompatManager) execFFmpeg(ctx context.Context, ffmpegBin string, ra
 		partPath,
 	}
 	cmd := exec.CommandContext(ctx, ffmpegBin, args...)
+	cmd.WaitDelay = 3 * time.Second
 	if err := cmd.Run(); err != nil {
 		return "", errors.New("FFmpeg 转换 HEIC 海报失败")
 	}
@@ -318,6 +346,9 @@ func (m *heicCompatManager) schedulePrune(keepPath string) {
 		var total int64
 		now := time.Now()
 		for _, ent := range entries {
+			if m.ctx != nil && m.ctx.Err() != nil {
+				return
+			}
 			if ent.IsDir() {
 				continue
 			}

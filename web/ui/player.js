@@ -100,6 +100,8 @@
       this.hideControlsTimer = null;
       this.loadingDelayTimer = null;
       this.preloadDelayTimer = null;
+      this.longPressTimer = null;
+      this.singleTapTimer = null;
       this._hudTimer = null;
       this._hudFlashUntil = 0;
       this.progressSaveTimer = null;
@@ -389,9 +391,29 @@
       };
     }
 
-    async open({ drama, episodes, episodeNumber, startPosition, forceLocal, initialPlan, onStateUpdate, onEpisodeChange }) {
+    async open({ drama, episodes, episodeNumber, startPosition, forceLocal, initialPlan, onStateUpdate, onEpisodeChange, onClose }) {
       const p = this.prefs();
+      clearTimeout(this.loadingDelayTimer);
+      clearTimeout(this.preloadDelayTimer);
+      clearTimeout(this.routeCheckTimer);
+      clearTimeout(this.noPictureTimer);
+      clearTimeout(this.hideControlsTimer);
+      clearTimeout(this.longPressTimer);
+      clearTimeout(this.singleTapTimer);
+      clearTimeout(this._hudTimer);
+      clearInterval(this.progressSaveTimer);
+      this._clearFsSyncTimers();
+      if (this._cleanupStageGestures) {
+        this._cleanupStageGestures();
+        this._cleanupStageGestures = null;
+      }
       this._clearPreloadedState(true);
+      this._destroyMedia(true);
+      if (this.plan) {
+        const stale = this.plan;
+        this.plan = null;
+        this._releasePlanSession(stale);
+      }
       this.active = true;
       this.drama = normalizeDrama(drama);
       this.episodes = Array.isArray(episodes) ? episodes : [];
@@ -404,6 +426,7 @@
       this.initialStartIndex = 0;
       this.onStateUpdate = onStateUpdate || null;
       this.onEpisodeChange = onEpisodeChange || null;
+      this.onClose = onClose || null;
       this.locked = false;
       this.mobileEpsOpen = false;
       this.pseudoFullscreen = false;
@@ -431,7 +454,7 @@
 
     async close() {
       if (!this.active) return;
-      this.resolveEpoch++;
+      const closeEpoch = ++this.resolveEpoch;
       this.active = false;
       this.routeValidating = false;
       this.loadingText = "";
@@ -440,19 +463,37 @@
       clearTimeout(this.routeCheckTimer);
       clearTimeout(this.noPictureTimer);
       clearTimeout(this.hideControlsTimer);
+      clearTimeout(this.longPressTimer);
+      clearTimeout(this.singleTapTimer);
       clearTimeout(this._hudTimer);
       clearInterval(this.progressSaveTimer);
-      await this._flushWatchProgress();
+      this._clearFsSyncTimers();
+      if (this._cleanupStageGestures) {
+        this._cleanupStageGestures();
+        this._cleanupStageGestures = null;
+      }
+      this.handlingFailureEpoch = -1;
+      this.routeFailureHandledAttach = -1;
+      const watchSnap = this._captureWatchSnapshot();
+      const stalePlan = this.plan;
+      this.plan = null;
+      const onCloseCb = this.onClose;
       this._clearPreloadedState(true);
       this._destroyMedia(true);
-      await this._releaseCurrentPlan();
-      await this._exitFullscreen();
       const root = document.getElementById("player-root");
-      root.classList.add("hidden");
-      root.innerHTML = "";
+      if (root) {
+        root.classList.add("hidden");
+        root.innerHTML = "";
+      }
       this.video = null;
       this.standbyVideo = null;
       this.shell = null;
+      this._sendWatchSnapshot(watchSnap);
+      this._releasePlanSession(stalePlan);
+      await this._exitFullscreen();
+      if (closeEpoch === this.resolveEpoch && typeof onCloseCb === "function") {
+        onCloseCb();
+      }
     }
 
     _currentEpisodeObj() {
@@ -496,11 +537,9 @@
         try {
           this.standbyVideo.pause();
           this.standbyVideo.muted = true;
-          if (fullReset) {
+          if (fullReset || this.standbyVideo.hasAttribute("src")) {
             this.standbyVideo.removeAttribute("src");
             this.standbyVideo.load();
-          } else if (this.standbyVideo.hasAttribute("src")) {
-            this.standbyVideo.removeAttribute("src");
           }
         } catch (_) {}
       }
@@ -584,6 +623,11 @@
         if (!data || !data.fatal) return;
         if (hls === this.standbyHls) {
           this.standbyFailed = true;
+          this.standbyReady = false;
+          this.standbyHls = null;
+          try {
+            hls.destroy();
+          } catch (_) {}
           return;
         }
         if (hls === this.hls && this.active) {
@@ -591,6 +635,8 @@
             mediaErrorRecoveries++;
             hls.recoverMediaError();
           } else {
+            const errEpoch = this.resolveEpoch;
+            const errAttach = this.attachEpoch;
             API.addLog(`[播放器] HLS 致命错误 (${data.type}/${data.details || "unknown"}) url=${url}`);
             if (
               window.ZGJApp &&
@@ -600,10 +646,20 @@
               !String(this.plan.url || "").includes("transcode=h264") &&
               (this.plan.codec === "hevc" || data.type === HlsLib.ErrorTypes.MEDIA_ERROR)
             ) {
-              this._switchToH264Transcode(this.resolveEpoch, this.attachEpoch, "HLS 流兼容转码");
+              this._switchToH264Transcode(errEpoch, errAttach, "HLS 流兼容转码")
+                .then((switched) => {
+                  if (!switched && this.active && errEpoch === this.resolveEpoch && errAttach === this.attachEpoch) {
+                    this._handleMediaFailure("流媒体分片加载失败", errAttach);
+                  }
+                })
+                .catch(() => {
+                  if (this.active && errEpoch === this.resolveEpoch) {
+                    this._handleMediaFailure("流媒体分片加载失败", this.attachEpoch);
+                  }
+                });
               return;
             }
-            this._handleMediaFailure("流媒体分片加载失败", this.attachEpoch);
+            this._handleMediaFailure("流媒体分片加载失败", errAttach);
           }
         }
       });
@@ -647,6 +703,8 @@
       this.attachEpoch++;
       this.ignoringMediaError = false;
       this.plan = nextPlan;
+      this.initialStartIndex = nextPlan && !nextPlan.local ? (nextPlan.routeIndex || 0) : 0;
+      this.baseStreamUrl = this._stripTranscodeParams(String((nextPlan && nextPlan.url) || ""));
 
       if (nextHls) {
         nextHls.config.maxBufferLength = 30;
@@ -679,6 +737,7 @@
           if (err && err.name === "NotAllowedError" && this.standbyVideo) {
             const restoreVideo = this.standbyVideo;
             const demoteVideo = this.video;
+            this.ignoringStandbyError = true;
             if (this.hls) {
               try {
                 this.hls.destroy();
@@ -689,13 +748,19 @@
               demoteVideo.pause();
               demoteVideo.muted = true;
               demoteVideo.removeAttribute("src");
+              demoteVideo.load();
             } catch (_) {}
             demoteVideo.classList.add("standby");
             restoreVideo.classList.remove("standby");
             this.video = restoreVideo;
             this.standbyVideo = demoteVideo;
+            clearTimeout(this.preloadDelayTimer);
             this._armLoadingSpinner(epoch, 200);
-            this._attachStream(nextPlan, epoch).catch(() => {});
+            this._attachStream(nextPlan, epoch).catch((attachErr) => {
+              if (this.active && epoch === this.resolveEpoch) {
+                this._handleMediaFailure((attachErr && attachErr.message) || "播放流恢复失败", this.attachEpoch, false);
+              }
+            });
           }
         });
       }
@@ -788,9 +853,14 @@
 
       this._destroyMedia(false);
 
+      const usePreloadedPlan = !routeOpts && this.preloadedKey === preloadKey && this.preloadedPlan && !preferLocalOnly;
+      if (!usePreloadedPlan && (this.preloadedPlan || this.standbyPlan || this.standbyHls)) {
+        this._clearPreloadedState(false);
+      }
+
       const hasWarmPlan = !routeOpts && !!(
         (providedPlan && providedPlan.url && !preferLocalOnly) ||
-        (this.preloadedKey === preloadKey && this.preloadedPlan && !preferLocalOnly)
+        usePreloadedPlan
       );
 
       if (hasWarmPlan) {
@@ -879,8 +949,18 @@
 
     _effectiveDuration() {
       const vd = this.video ? Number(this.video.duration) : NaN;
-      if (Number.isFinite(vd) && vd > 0) return vd;
       const pd = this.plan ? Number(this.plan.duration) : NaN;
+      const isTranscoded = !!(this.plan && String(this.plan.url || "").includes("transcode=h264"));
+      if (isTranscoded) {
+        const offset = this.transcodeOffset || 0;
+        if (Number.isFinite(vd) && vd > 0) {
+          const est = vd + offset;
+          return Number.isFinite(pd) && pd > 0 ? Math.max(pd, est) : est;
+        }
+        if (Number.isFinite(pd) && pd > 0) return pd;
+        return 0;
+      }
+      if (Number.isFinite(vd) && vd > 0) return vd;
       if (Number.isFinite(pd) && pd > 0) return pd;
       return 0;
     }
@@ -923,20 +1003,43 @@
       return true;
     }
 
+    _stripTranscodeParams(raw) {
+      if (!raw) return "";
+      try {
+        const u = new URL(raw, window.location.origin);
+        u.searchParams.delete("transcode");
+        u.searchParams.delete("start");
+        return raw.startsWith("/") ? `${u.pathname}${u.search}${u.hash}` : u.toString();
+      } catch (_) {
+        return raw.replace(/([?&])(transcode|start)=[^&]*/g, "").replace(/[?&]+$/, "");
+      }
+    }
+
     _buildTranscodedUrl(startSec) {
       const raw = this.baseStreamUrl || (this.plan ? String(this.plan.url || "") : "");
       if (!raw) return "";
-      const clean = raw.replace(/([?&])(transcode|start)=[^&]*/g, "").replace(/[?&]+$/, "");
-      const sep = clean.includes("?") ? "&" : "?";
-      const pos = Number(startSec) > 1 ? `&start=${Number(startSec).toFixed(1)}` : "";
-      return `${clean}${sep}transcode=h264${pos}`;
+      try {
+        const u = new URL(raw, window.location.origin);
+        u.searchParams.set("transcode", "h264");
+        if (Number(startSec) > 1) {
+          u.searchParams.set("start", Number(startSec).toFixed(1));
+        } else {
+          u.searchParams.delete("start");
+        }
+        return raw.startsWith("/") ? `${u.pathname}${u.search}${u.hash}` : u.toString();
+      } catch (_) {
+        const clean = this._stripTranscodeParams(raw);
+        const sep = clean.includes("?") ? "&" : "?";
+        const pos = Number(startSec) > 1 ? `&start=${Number(startSec).toFixed(1)}` : "";
+        return `${clean}${sep}transcode=h264${pos}`;
+      }
     }
 
     async _switchToH264Transcode(epoch, curAttach, reasonText) {
       if (!this.active || !this.plan || epoch !== this.resolveEpoch || curAttach !== this.attachEpoch) return false;
       if (!window.ZGJApp || !window.ZGJApp.ffmpegReady || this.triedTranscode) return false;
       if (!this.baseStreamUrl) {
-        this.baseStreamUrl = String(this.plan.url || "").replace(/([?&])(transcode|start)=[^&]*/g, "").replace(/[?&]+$/, "");
+        this.baseStreamUrl = this._stripTranscodeParams(String(this.plan.url || ""));
       }
       if (!this.baseStreamUrl) return false;
       const curPos = this.resumePosition > 1 ? this.resumePosition : this._effectiveCurrentTime();
@@ -990,12 +1093,21 @@
       if (this.plan.codec === "hevc") {
         window._zgjHevcUnsupported = true;
       }
-      if (await this._switchToH264Transcode(epoch, curAttach, "检测到视频只有声音没有画面（videoWidth=0）")) {
-        return;
+      let transcodeThrew = false;
+      try {
+        if (await this._switchToH264Transcode(epoch, curAttach, "检测到视频只有声音没有画面（videoWidth=0）")) {
+          return;
+        }
+      } catch (err) {
+        transcodeThrew = true;
+        if (!this.active || epoch !== this.resolveEpoch) return;
+        API.addLog(`[播放器] 启用 H.264 转码失败: ${err && err.message ? err.message : err}`);
       }
+      if (!this.active || epoch !== this.resolveEpoch) return;
+      if (!transcodeThrew && curAttach !== this.attachEpoch) return;
       API.addLog("[播放器] 检测到视频有声无画，尝试切换备用线路");
       const msg = "检测到当前视频只有声音没有画面（可能为 HEVC/H.265 编码不兼容，且未检测到可用的 FFmpeg 转码环境）";
-      await this._handleMediaFailure(msg, curAttach, false);
+      await this._handleMediaFailure(msg, this.attachEpoch, false);
     }
 
     async _seekToAbsolute(targetSec) {
@@ -1027,7 +1139,13 @@
             isHls: false,
             url: this._buildTranscodedUrl(this.transcodeOffset)
           };
-          await this._attachStream(this.plan, epoch);
+          try {
+            await this._attachStream(this.plan, epoch);
+          } catch (err) {
+            if (epoch === this.resolveEpoch && this.active) {
+              this._handleMediaFailure((err && err.message) || "转码跳转失败", this.attachEpoch, false);
+            }
+          }
         }
       } else if (Number.isFinite(this.video.duration) && this.video.duration > 0) {
         this.video.currentTime = target;
@@ -1043,12 +1161,13 @@
       const video = this.video;
       const rawUrl = String(plan.url);
       const isTranscoded = rawUrl.includes("transcode=h264");
+      const startAttach = this.attachEpoch;
       if (!isTranscoded) {
         this.baseStreamUrl = rawUrl;
         this.transcodeOffset = 0;
         if (plan.codec === "hevc" && !this.triedTranscode && window.ZGJApp && window.ZGJApp.ffmpegReady) {
           const canHevc = await this._canBrowserDecodeHevc();
-          if (epoch !== this.resolveEpoch || !this.active) return;
+          if (epoch !== this.resolveEpoch || startAttach !== this.attachEpoch || !this.active) return;
           if (!canHevc) {
             const startSec = this.resumePosition > 1 ? Math.floor(this.resumePosition * 10) / 10 : 0;
             const transUrl = this._buildTranscodedUrl(startSec);
@@ -1124,7 +1243,16 @@
       const clamped = Math.min(targetIdx, Math.max(0, (plan.routeCount || 1) - 1));
       let cur = plan;
       while ((cur.routeIndex || 0) < clamped && cur.session) {
-        const nextPlan = await API.rpc("fallback", { session: cur.session });
+        let nextPlan = null;
+        try {
+          nextPlan = await API.rpc("fallback", { session: cur.session });
+        } catch (_) {
+          if (!this.active || (epoch !== null && epoch !== this.resolveEpoch)) {
+            this._releasePlanSession(cur);
+            return null;
+          }
+          return cur;
+        }
         if (!this.active || (epoch !== null && epoch !== this.resolveEpoch)) {
           this._releasePlanSession(nextPlan);
           return null;
@@ -1199,12 +1327,12 @@
       }
       if (hasPic) {
         this._markRouteVerified();
+        this._queueNextPreload(450);
       } else {
         this._scheduleNoVideoPictureCheck(this.video);
         this._syncUI();
       }
       this._ensureDanmakuWindow();
-      this._queueNextPreload(450);
     }
 
     async _onNativeVideoError(failedUrl, errCode) {
@@ -1223,10 +1351,10 @@
             headers: { Range: "bytes=0-4095" },
             credentials: "same-origin"
           });
-          if (epoch !== this.resolveEpoch || !this.active) return;
+          if (epoch !== this.resolveEpoch || curAttach !== this.attachEpoch || !this.active) return;
           const ct = (resp.headers.get("Content-Type") || "").toLowerCase();
           const buf = new Uint8Array(await resp.arrayBuffer());
-          if (epoch !== this.resolveEpoch || !this.active) return;
+          if (epoch !== this.resolveEpoch || curAttach !== this.attachEpoch || !this.active) return;
           const headLatin1 = Array.from(buf.slice(0, 512), (b) => String.fromCharCode(b)).join("");
           if (ct.includes("mpegurl") || headLatin1.trimStart().startsWith("#EXTM3U")) {
             this.plan.isHls = true;
@@ -1240,20 +1368,32 @@
         } catch (_) {}
       }
 
+      if (epoch !== this.resolveEpoch || curAttach !== this.attachEpoch || !this.active) return;
+
+      let transcodeThrew = false;
       if ((errCode === 3 || errCode === 4) && !failedUrl.includes("transcode=h264") && (hevcUnsupported || this.plan.local || this.plan.isHls)) {
         if (hevcUnsupported) {
           window._zgjHevcUnsupported = true;
         }
-        if (await this._switchToH264Transcode(epoch, curAttach, `原生解码错误 (code=${errCode})`)) {
-          return;
+        try {
+          if (await this._switchToH264Transcode(epoch, curAttach, `原生解码错误 (code=${errCode})`)) {
+            return;
+          }
+        } catch (err) {
+          transcodeThrew = true;
+          if (epoch !== this.resolveEpoch || !this.active) return;
+          API.addLog(`[播放器] 启用 H.264 转码失败: ${err && err.message ? err.message : err}`);
         }
       }
+
+      if (epoch !== this.resolveEpoch || !this.active) return;
+      if (!transcodeThrew && curAttach !== this.attachEpoch) return;
 
       API.addLog(`[播放器] 原生解码或网络错误 (code=${errCode}) url=${failedUrl}`);
       const msg = hevcUnsupported
         ? "当前浏览器不支持 HEVC (H.265) 视频硬件解码，请使用最新版 Edge / Chrome / Safari，或在服务端安装 FFmpeg 开启兼容转码"
         : "媒体解码或网络读取失败";
-      await this._handleMediaFailure(msg, curAttach, false);
+      await this._handleMediaFailure(msg, this.attachEpoch, false);
     }
 
     async _advanceToNextRoute(epoch, prevIdx, reason) {
@@ -1369,6 +1509,7 @@
       }
 
       if (epoch !== this.resolveEpoch || !this.active) return;
+      this._destroyMedia(false);
       this.routeValidating = false;
       this.loadingText = "";
       this.loading = false;
@@ -1438,7 +1579,7 @@
           if (res.state && this.onStateUpdate) this.onStateUpdate(res.state);
         })
         .catch(() => {});
-      const curPos = this.video ? this.video.currentTime : 0;
+      const curPos = this._effectiveCurrentTime();
       await this._loadEpisode(this.currentIndex, curPos, false);
     }
 
@@ -1491,6 +1632,7 @@
         return;
       }
       this._clearPreloadedState(false);
+      const epoch = this.resolveEpoch;
       this.preloadedKey = key;
       try {
         let p = await API.rpc("preload", {
@@ -1499,10 +1641,10 @@
           index: nextEp.number,
           quality: this.preferredQuality
         });
-        if (this.active && this.preloadedKey === key && this.preferredRouteIndex > 0 && p && !p.local && p.session) {
-          p = await this._advancePlanToRouteIndex(p, this.preferredRouteIndex, null);
+        if (this.active && epoch === this.resolveEpoch && this.preloadedKey === key && this.preferredRouteIndex > 0 && p && !p.local && p.session) {
+          p = await this._advancePlanToRouteIndex(p, this.preferredRouteIndex, epoch);
         }
-        if (this.active && this.preloadedKey === key && this.currentIndex + 1 === nextEp.number && p && p.url) {
+        if (this.active && epoch === this.resolveEpoch && this.preloadedKey === key && this.currentIndex + 1 === nextEp.number && p && p.url) {
           this.preloadedPlan = p;
           this._warmStandbyPlan(key, p);
         } else {
@@ -1530,6 +1672,10 @@
       const sv = this.standbyVideo;
       const url = plan.url;
       if (plan.codec === "hevc" && window.ZGJApp && window.ZGJApp.ffmpegReady && !(await this._canBrowserDecodeHevc())) {
+        if (sbEpoch === this.standbyEpoch) {
+          this.standbyKey = "";
+          this.standbyPlan = null;
+        }
         return;
       }
       if (!this.active || sbEpoch !== this.standbyEpoch || this.preloadedKey !== key) return;
@@ -1582,7 +1728,9 @@
           this.danmakuBuckets.set(winStart, page.items);
         }
       } catch (_) {
-        this.danmakuBuckets.set(winStart, []);
+        if (this.plan && `${this.plan.session}:${winStart}` === reqKey) {
+          this.danmakuBuckets.set(winStart, []);
+        }
       } finally {
         if (this.danmakuLoadingKey === reqKey) {
           this.danmakuLoadingKey = "";
@@ -1681,6 +1829,12 @@
     }
 
     _showControlsTemporarily() {
+      if (this.locked) {
+        this.controlsVisible = false;
+        clearTimeout(this.hideControlsTimer);
+        if (this.shell) this.shell.classList.add("controls-hidden");
+        return;
+      }
       this.controlsVisible = true;
       if (this.shell) this.shell.classList.remove("controls-hidden");
       clearTimeout(this.hideControlsTimer);
@@ -1967,7 +2121,7 @@
           if (!this._hudFlashUntil || Date.now() >= this._hudFlashUntil) {
             this._showHud("");
           }
-          this.shell.classList.remove("paused");
+          if (this.shell) this.shell.classList.remove("paused");
           this._syncPlayButton();
           if (this.controlsVisible) {
             this._showControlsTemporarily();
@@ -1976,7 +2130,7 @@
         });
         v.addEventListener("pause", () => {
           if (v !== this.video) return;
-          this.shell.classList.add("paused");
+          if (this.shell) this.shell.classList.add("paused");
           this._syncPlayButton();
           this._flushWatchProgress();
         });
@@ -2122,8 +2276,6 @@
     _bindStageGestures(stage) {
       let pointerDown = null;
       let gestureMode = "";
-      let longPressTimer = null;
-      let singleTapTimer = null;
       let wasLongPress = false;
       let lastTapAt = 0;
       let lastTapX = 0;
@@ -2137,16 +2289,22 @@
         !!(
           target &&
           target.closest(
-            "button, input, select, option, textarea, a, .p-btn, .player-range, .player-lock-btn, .player-center-state, .player-side-panel"
+            "button, input, select, option, textarea, a, .p-btn, .player-range, .player-lock-btn, .player-side-panel"
           )
         );
+
+      stage.addEventListener("contextmenu", (e) => {
+        if (!isInteractiveTarget(e.target)) {
+          e.preventDefault();
+        }
+      });
 
       stage.addEventListener("dblclick", (e) => {
         if (Date.now() - lastNonMouseAt < 1200) return;
         if (isInteractiveTarget(e.target)) return;
         if (this.locked) return;
-        clearTimeout(singleTapTimer);
-        singleTapTimer = null;
+        clearTimeout(this.singleTapTimer);
+        this.singleTapTimer = null;
         const m = this._stageMetrics(stage, e.clientX, e.clientY);
         if (this.prefs().doubleTapSeek && (m.relX < 0.3 || m.relX > 0.7)) {
           this._seekBy(m.relX < 0.3 ? -10 : 10);
@@ -2164,26 +2322,37 @@
         if (isInteractiveTarget(e.target)) return;
         if (this.mobileEpsOpen) {
           this.mobileEpsOpen = false;
-          this.shell.classList.remove("mobile-eps-open");
-          const epsBtn = this.shell.querySelector('[data-act="episodes"]');
-          if (epsBtn) epsBtn.classList.remove("active");
+          if (this.shell) {
+            this.shell.classList.remove("mobile-eps-open");
+            const epsBtn = this.shell.querySelector('[data-act="episodes"]');
+            if (epsBtn) epsBtn.classList.remove("active");
+          }
+          return;
+        }
+        if (pointerDown && e.pointerId !== pointerDown.id) {
+          clearTimeout(this.longPressTimer);
+          this.longPressTimer = null;
           return;
         }
         const recentlyHoverWoke = e.pointerType === "mouse" && Date.now() - lastHoverWakeAt < 450;
         pointerDown = {
           id: e.pointerId,
+          pointerType: e.pointerType,
           x: e.clientX,
           y: e.clientY,
           controlsVisibleAtDown: this.controlsVisible && !recentlyHoverWoke,
-          startTime: this.video ? this.video.currentTime : 0,
+          startTime: this._effectiveCurrentTime(),
           startVol: this.volume,
           startBright: this.brightness
         };
         gestureMode = "";
         wasLongPress = false;
-        clearTimeout(longPressTimer);
+        clearTimeout(this.longPressTimer);
+        this.longPressTimer = null;
         if (!this.locked && this.video && !this.video.paused) {
-          longPressTimer = setTimeout(() => {
+          this.longPressTimer = setTimeout(() => {
+            this.longPressTimer = null;
+            if (!this.active || !this.video || this.locked || !pointerDown) return;
             wasLongPress = true;
             this.video.playbackRate = 2.0;
             this._showHud("⏩ 2.0x 倍速播放中");
@@ -2193,9 +2362,16 @@
 
       stage.addEventListener("pointermove", (e) => {
         if (e.pointerType === "mouse") {
+          if (pointerDown && pointerDown.pointerType === "mouse" && e.pointerId === pointerDown.id) {
+            const mm = this._stageMetrics(stage, e.clientX, e.clientY, pointerDown.x, pointerDown.y);
+            if (Math.abs(mm.dx) > 14 || Math.abs(mm.dy) > 14) {
+              clearTimeout(this.longPressTimer);
+              this.longPressTimer = null;
+            }
+          }
           if (
             !pointerDown &&
-            !singleTapTimer &&
+            !this.singleTapTimer &&
             Date.now() - lastNonMouseAt > 1200 &&
             !this.locked &&
             !isInteractiveTarget(e.target)
@@ -2216,7 +2392,8 @@
         if (!pointerDown || e.pointerId !== pointerDown.id) return;
         const m = this._stageMetrics(stage, e.clientX, e.clientY, pointerDown.x, pointerDown.y);
         if (Math.abs(m.dx) > 14 || Math.abs(m.dy) > 14) {
-          clearTimeout(longPressTimer);
+          clearTimeout(this.longPressTimer);
+          this.longPressTimer = null;
         }
         if (this.locked || wasLongPress) return;
         if (!gestureMode) {
@@ -2229,11 +2406,17 @@
               gestureMode = "episode";
             }
           }
+          if (gestureMode) {
+            try {
+              stage.setPointerCapture(e.pointerId);
+            } catch (_) {}
+          }
         }
-        if (gestureMode === "seek" && this.video && Number.isFinite(this.video.duration)) {
-          const target = Math.max(0, Math.min(this.video.duration, pointerDown.startTime + (m.dx / Math.max(200, m.width)) * 90));
+        const effDur = this._effectiveDuration();
+        if (gestureMode === "seek" && this.video && effDur > 0) {
+          const target = Math.max(0, Math.min(effDur, pointerDown.startTime + (m.dx / Math.max(200, m.width)) * 90));
           pointerDown.targetSeek = target;
-          this._showHud(`${formatTime(target)} / ${formatTime(this.video.duration)}`);
+          this._showHud(`${formatTime(target)} / ${formatTime(effDur)}`);
         } else if (gestureMode === "volume") {
           const nextVol = Math.max(0, Math.min(1, pointerDown.startVol - m.dy / Math.max(160, m.height * 0.7)));
           this._applyVolume(nextVol, true);
@@ -2253,37 +2436,47 @@
         if (e.pointerType !== "mouse") {
           lastNonMouseAt = Date.now();
         } else if (Date.now() - lastNonMouseAt < 1200) {
-          pointerDown = null;
+          if (pointerDown && pointerDown.pointerType === "mouse" && e.pointerId === pointerDown.id) {
+            pointerDown = null;
+          }
           return;
         }
         if (!pointerDown || e.pointerId !== pointerDown.id) return;
-        clearTimeout(longPressTimer);
+        clearTimeout(this.longPressTimer);
+        this.longPressTimer = null;
+        try {
+          if (stage.hasPointerCapture && stage.hasPointerCapture(e.pointerId)) {
+            stage.releasePointerCapture(e.pointerId);
+          }
+        } catch (_) {}
         const m = this._stageMetrics(stage, e.clientX, e.clientY, pointerDown.x, pointerDown.y);
         const p = pointerDown;
+        const activeGesture = gestureMode;
         pointerDown = null;
+        gestureMode = "";
 
         if (wasLongPress) {
+          wasLongPress = false;
           if (this.video) this.video.playbackRate = this.speed;
           this._showHud("");
           return;
         }
 
         if (e.type === "pointercancel") {
-          if (gestureMode) this._showHud("");
+          if (activeGesture) this._showHud("");
           return;
         }
 
-        if (gestureMode === "seek" && typeof p.targetSeek === "number" && this.video) {
-          this.video.currentTime = p.targetSeek;
-          this.danmakuFired.clear();
+        if (activeGesture === "seek" && typeof p.targetSeek === "number" && this.video) {
+          this._seekToAbsolute(p.targetSeek);
           this._showHud("");
           return;
         }
-        if (gestureMode === "volume" || gestureMode === "brightness") {
+        if (activeGesture === "volume" || activeGesture === "brightness") {
           this._showHud("");
           return;
         }
-        if (gestureMode === "episode" && Math.abs(m.dy) > 68) {
+        if (activeGesture === "episode" && Math.abs(m.dy) > 68) {
           if (m.dy < 0) {
             this._stepEpisode(1);
           } else {
@@ -2293,8 +2486,13 @@
         }
 
         if (Math.abs(m.dx) < 16 && Math.abs(m.dy) < 16) {
+          if (this.locked) {
+            this._flashHud("🔒 屏幕已锁定，点击左侧锁图标解锁", 1100);
+            return;
+          }
           const applySingleTap = () => {
-            singleTapTimer = null;
+            this.singleTapTimer = null;
+            if (!this.active || this.locked) return;
             if (!p.controlsVisibleAtDown) {
               this._showControlsTemporarily();
             } else {
@@ -2308,8 +2506,8 @@
             const now = Date.now();
             const dist = Math.hypot(e.clientX - lastTapX, e.clientY - lastTapY);
             if (!this.locked && now - lastTapAt < 330 && dist < 72) {
-              clearTimeout(singleTapTimer);
-              singleTapTimer = null;
+              clearTimeout(this.singleTapTimer);
+              this.singleTapTimer = null;
               lastTapAt = 0;
               if (this.prefs().doubleTapSeek && (m.relX < 0.3 || m.relX > 0.7)) {
                 this._seekBy(m.relX < 0.3 ? -10 : 10);
@@ -2321,18 +2519,38 @@
             lastTapAt = now;
             lastTapX = e.clientX;
             lastTapY = e.clientY;
-            clearTimeout(singleTapTimer);
-            singleTapTimer = setTimeout(applySingleTap, 240);
+            clearTimeout(this.singleTapTimer);
+            this.singleTapTimer = setTimeout(applySingleTap, 340);
             return;
           }
 
-          clearTimeout(singleTapTimer);
-          singleTapTimer = setTimeout(applySingleTap, 240);
+          clearTimeout(this.singleTapTimer);
+          this.singleTapTimer = setTimeout(applySingleTap, 240);
         }
       };
 
-      stage.addEventListener("pointerup", finishPointer);
-      stage.addEventListener("pointercancel", finishPointer);
+      const resetPointerOnBlur = () => {
+        if (!pointerDown && !wasLongPress && !gestureMode) return;
+        clearTimeout(this.longPressTimer);
+        this.longPressTimer = null;
+        pointerDown = null;
+        gestureMode = "";
+        if (wasLongPress) {
+          wasLongPress = false;
+          if (this.video) this.video.playbackRate = this.speed;
+        }
+        this._showHud("");
+      };
+
+      window.addEventListener("pointerup", finishPointer);
+      window.addEventListener("pointercancel", finishPointer);
+      window.addEventListener("blur", resetPointerOnBlur);
+      this._cleanupStageGestures = () => {
+        window.removeEventListener("pointerup", finishPointer);
+        window.removeEventListener("pointercancel", finishPointer);
+        window.removeEventListener("blur", resetPointerOnBlur);
+        resetPointerOnBlur();
+      };
     }
 
     _handleAction(act) {
@@ -2583,12 +2801,14 @@
       const center = this.shell.querySelector(".player-center-state");
       if (this.loading) {
         center.classList.remove("hidden");
+        center.classList.add("is-loading");
         const msg = this.loadingText || `正在解析第 ${this.currentIndex} 集播放流...`;
         const hint = this.routeValidating && this.plan && (this.plan.routeCount || 1) > 1
           ? `<div style="font-size:12px;color:rgba(255,255,255,0.72);">若当前线路不可用将自动校验下一条线路</div>`
           : "";
         center.innerHTML = `<div class="boot-spinner"></div><div>${esc(msg)}</div>${hint}`;
       } else if (this.errorText) {
+        center.classList.remove("is-loading");
         const canRestoreOrigin = this.manualOriginWasReady && this.manualOriginIndex >= 0;
         const canContinueNext =
           this.plan &&
@@ -2619,6 +2839,7 @@
         if (fb) fb.onclick = () => this.switchRouteManually();
         center.querySelector("#p-err-close").onclick = () => this.close();
       } else {
+        center.classList.remove("is-loading");
         center.classList.add("hidden");
         center.innerHTML = "";
       }

@@ -86,6 +86,10 @@ func (engine *nativeEngine) nativeOpenPlayback(ctx context.Context, choice nativ
 	choice.streamSession = ""
 	{
 		engine.mu.Lock()
+		if engine.closed {
+			engine.mu.Unlock()
+			return nativePlan{}, context.Canceled
+		}
 		if engine.stream == nil {
 			engine.stream, err = newNativeStreamServer(engine.downloader)
 		}

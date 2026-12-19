@@ -45,6 +45,9 @@ func (cache *nativeCoverCache) repair(ctx context.Context, drama nativeDrama, fo
 			case <-ctx.Done():
 				return "", ctx.Err()
 			case <-previous.done:
+				if (errors.Is(previous.err, context.Canceled) || errors.Is(previous.err, context.DeadlineExceeded)) && ctx.Err() == nil {
+					return cache.repair(ctx, drama, force)
+				}
 				return previous.address, previous.err
 			}
 		}
@@ -68,20 +71,42 @@ func (cache *nativeCoverCache) repair(ctx context.Context, drama nativeDrama, fo
 	call := &nativeCoverRepair{done: make(chan struct{})}
 	cache.repairs[drama.ID] = call
 	cache.mu.Unlock()
+	completed := false
+	defer func() {
+		if !completed {
+			cache.mu.Lock()
+			if cache.repairs[drama.ID] == call {
+				delete(cache.repairs, drama.ID)
+			}
+			call.err = errors.New("海报修复异常")
+			close(call.done)
+			cache.mu.Unlock()
+		}
+	}()
 	work, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	var address string
 	var err error
 	select {
 	case cache.repairSlots <- struct{}{}:
-		address, err = cache.downloader.nativeCoverAddress(work, drama)
-		<-cache.repairSlots
+		func() {
+			defer func() { <-cache.repairSlots }()
+			address, err = cache.downloader.nativeCoverAddress(work, drama)
+		}()
 	case <-work.Done():
 		err = work.Err()
 	}
 	cache.mu.Lock()
-	call.address, call.err, call.retryAt = address, err, time.Now().Add(5*time.Minute)
+	call.address, call.err = address, err
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		if cache.repairs[drama.ID] == call {
+			delete(cache.repairs, drama.ID)
+		}
+	} else {
+		call.retryAt = time.Now().Add(5 * time.Minute)
+	}
 	close(call.done)
+	completed = true
 	cache.mu.Unlock()
 	return address, err
 }

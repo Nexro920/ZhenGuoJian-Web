@@ -8,26 +8,38 @@ import (
 	"strings"
 )
 
-func (manager *nativeDownloads) jobDirectory(job nativeDownloadJob) string {
+func jobDirectoryAt(root string, job nativeDownloadJob) string {
 	if job.Folder != "" {
-		return filepath.Join(manager.root, filepath.FromSlash(job.Folder))
+		return filepath.Join(root, filepath.FromSlash(job.Folder))
 	}
-	return filepath.Join(manager.root, job.ID)
+	return filepath.Join(root, job.ID)
+}
+
+func outputFileAt(root, output string) string {
+	return filepath.Join(root, filepath.FromSlash(output))
+}
+
+func (manager *nativeDownloads) jobDirectory(job nativeDownloadJob) string {
+	return jobDirectoryAt(manager.root, job)
+}
+
+func localFilesValidAt(root string, record nativeDownloadRecord) bool {
+	if record.Output != "" {
+		info, err := os.Stat(outputFileAt(root, record.Output))
+		return err == nil && info.Mode().IsRegular() && info.Size() > 0 && (record.Bytes <= 0 || info.Size() == record.Bytes)
+	}
+	return rawFilesValidAt(root, record)
 }
 
 func (manager *nativeDownloads) localFilesValid(record nativeDownloadRecord) bool {
-	if record.Output != "" {
-		info, err := os.Stat(manager.outputFile(record.Output))
-		return err == nil && info.Mode().IsRegular() && info.Size() > 0 && (record.Bytes <= 0 || info.Size() == record.Bytes)
-	}
-	return manager.rawFilesValid(record)
+	return localFilesValidAt(manager.root, record)
 }
 
-func (manager *nativeDownloads) rawFilesValid(record nativeDownloadRecord) bool {
+func rawFilesValidAt(root string, record nativeDownloadRecord) bool {
 	if record.File == "" {
 		return false
 	}
-	directory := manager.jobDirectory(record.nativeDownloadJob)
+	directory := jobDirectoryAt(root, record.nativeDownloadJob)
 	seen := map[string]bool{}
 	var validate func(string, int) bool
 	validate = func(name string, depth int) bool {
@@ -70,6 +82,10 @@ func (manager *nativeDownloads) rawFilesValid(record nativeDownloadRecord) bool 
 		return true
 	}
 	return validate(record.File, 0)
+}
+
+func (manager *nativeDownloads) rawFilesValid(record nativeDownloadRecord) bool {
+	return rawFilesValidAt(manager.root, record)
 }
 
 type nativeDownloadControlResult struct {

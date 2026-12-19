@@ -222,6 +222,9 @@ func parseHuangguoRanking(rows []map[string]any, pageURL string) (rankingPage, e
 	result := rankingPage{Items: make([]rankingItem, 0, len(rows)), TotalPages: 1}
 	seen := map[string]bool{}
 	for index, row := range rows {
+		if row == nil {
+			return rankingPage{}, failure
+		}
 		row["id"] = row["video_id"]
 		drama, ok := dramaFromAIMap(row, pageURL, mapString(row, "cate_name"))
 		if !ok || !rankingSourceID.MatchString(drama.SourceID) || seen[drama.SourceID] {

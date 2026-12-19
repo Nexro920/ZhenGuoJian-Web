@@ -92,8 +92,10 @@
       this.exploreWarning = "";
       this.exploreError = "";
       this.exploreEpoch = 0;
+      this.exploreCatEpoch = 0;
 
       this.searchQuery = "";
+      this.submittedSearchQuery = "";
       this.searchSuggestions = [];
       this.searchItems = [];
       this.searchPage = 1;
@@ -102,6 +104,10 @@
       this.searchWarning = "";
       this.searchSubmitted = false;
       this.searchEpoch = 0;
+      this.stateEpoch = 0;
+      this._authSyncing = false;
+      this._mergingDramas = new Set();
+      this.suggestEpoch = 0;
       this.suggestTimer = null;
 
       this.followFilter = "";
@@ -118,6 +124,10 @@
       this.downloadTab = "active";
       this.downloadJobs = [];
       this.downloadPollTimer = null;
+      this._downloadsRefreshing = false;
+      this._lastDownloadsSig = "";
+      this._resizeRaf = 0;
+      this._renderedDetailId = "";
       this.storageInfo = null;
       this.resourceSettings = null;
       this.logLines = [];
@@ -158,7 +168,13 @@
       if (this.mediaDark && this.mediaDark.addEventListener) {
         this.mediaDark.addEventListener("change", () => this.applyAppearance());
       }
-      window.addEventListener("resize", () => this.applyAppearance());
+      window.addEventListener("resize", () => {
+        if (this._resizeRaf) return;
+        this._resizeRaf = requestAnimationFrame(() => {
+          this._resizeRaf = 0;
+          this.applyAppearance();
+        });
+      });
       window.addEventListener("keydown", (e) => this._handleGlobalKeys(e));
       CoverHydrator.configure({
         dramaLookup: (id) => this._findDramaById(id),
@@ -200,24 +216,87 @@
       }
     }
 
+    handleAuthForbidden() {
+      if (this._authSyncing || !this.state || this.state.locked) return;
+      this._authSyncing = true;
+      API.getStoreState()
+        .then((res) => {
+          if (res && res.state && res.state.locked) {
+            this.setState(res.state);
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          this._authSyncing = false;
+        });
+    }
+
+    _resetSensitiveViewState() {
+      this._stopDownloadsPolling();
+      this.downloadJobs = [];
+      this.resourceSettings = null;
+      this.storageInfo = null;
+      this.logLines = [];
+      this.sourceCheckResults = {};
+      this.searchEpoch++;
+      this.suggestEpoch++;
+      clearTimeout(this.suggestTimer);
+      this.searchQuery = "";
+      this.submittedSearchQuery = "";
+      this.searchSuggestions = [];
+      this.searchItems = [];
+      this.searchPage = 1;
+      this.searchHasMore = false;
+      this.searchLoading = false;
+      this.searchSubmitted = false;
+      this.searchWarning = "";
+      this.followBatchMode = false;
+      this.followSelected.clear();
+      this.historyBatchMode = false;
+      this.historySelected.clear();
+    }
+
     setState(nextState) {
       if (!nextState) return;
       const prevSource = this.state ? this.state.source : "";
+      const prevProfileId = this.state && this.state.profile ? this.state.profile.id : "";
+      const nextProfileId = nextState.profile ? nextState.profile.id : "";
       const wasLocked = this.state ? this.state.locked : true;
+      const profileChanged = !!(prevProfileId && nextProfileId && prevProfileId !== nextProfileId);
+      this.stateEpoch++;
       this.state = nextState;
       document.title = `${this.state.appName || "真果鉴"} 网页版`;
-      this.applyAppearance();
+      this.applyAppearance(true);
 
       if (this.state.locked) {
-        this._stopDownloadsPolling();
+        if (Player.active) Player.close();
+        if (this.detailOpen) this.closeDetail();
+        this._closeModal();
+        this._resetSensitiveViewState();
         this.render();
         return;
       }
 
-      if (wasLocked || prevSource !== this.state.source) {
+      if (profileChanged) {
+        if (Player.active) Player.close();
+        if (this.detailOpen) this.closeDetail();
+        this._resetSensitiveViewState();
+      }
+      if (!this.state.canDownload && this.view === "downloads") {
+        this.view = "explore";
+      }
+
+      if (wasLocked || profileChanged || prevSource !== this.state.source) {
+        if (prevSource && prevSource !== this.state.source) {
+          this.searchEpoch++;
+          this.suggestEpoch++;
+          clearTimeout(this.suggestTimer);
+          this.searchLoading = false;
+          this.searchSuggestions = [];
+        }
         this._initExploreForSource(this.state.source);
-        if (!wasLocked && prevSource && this.view === "search" && this.searchQuery.trim()) {
-          this.runSearch(this.searchQuery, 1);
+        if (!wasLocked && !profileChanged && prevSource && this.view === "search" && this.submittedSearchQuery.trim()) {
+          this.runSearch(this.submittedSearchQuery, 1);
           return;
         }
       }
@@ -228,8 +307,10 @@
     }
 
     async _afterUnlockedInit() {
-      this._initExploreForSource(this.state.source);
-      if (this.state.canDownload) {
+      if (this.exploreSource !== this.state.source) {
+        this._initExploreForSource(this.state.source);
+      }
+      if (this.state.canDownload && !this._downloadsRefreshing) {
         await this._refreshDownloadsOnce();
       }
       if (!this.hongguoReady && this._sourceEnabled("hongguo")) {
@@ -272,7 +353,7 @@
       return "window";
     }
 
-    applyAppearance() {
+    applyAppearance(skipRender) {
       const html = document.documentElement;
       const tm = (this.state && this.state.themeMode) || "system";
       const dark = tm === "dark" || (tm === "system" && (!this.mediaDark || this.mediaDark.matches));
@@ -289,7 +370,7 @@
       if (metaTheme) {
         metaTheme.setAttribute("content", dark ? "#0f1218" : "#f4f6fa");
       }
-      if (prevLayout && prevLayout !== nextLayout && this.state) {
+      if (!skipRender && prevLayout && prevLayout !== nextLayout && this.state) {
         this.render();
       }
     }
@@ -460,13 +541,14 @@
     async _loadExploreCategories(force) {
       const src = this.exploreSource;
       if (!src) return;
+      const catEpoch = ++this.exploreCatEpoch;
       try {
         const [boardsRes, catsRes, cachedRes] = await Promise.all([
           API.rpc("rankingBoards").catch(() => ({ items: [] })),
           API.rpc("categories", { source: src, force: !!force, session: `categories-${src}` }).catch(() => ({ items: [] })),
           API.rpc("cached", { source: src, category: "" }).catch(() => ({ items: [] }))
         ]);
-        if (src !== this.exploreSource) return;
+        if (catEpoch !== this.exploreCatEpoch || src !== this.exploreSource) return;
 
         for (const row of (cachedRes && cachedRes.items) || []) {
           const d = normalizeDrama(row);
@@ -509,10 +591,16 @@
         }
         tabs.push(...remoteCats, ...localCats);
         this.exploreTabs = tabs;
+        let tabReset = false;
         if (!tabs.some((t) => t.id === this.exploreTabId)) {
           this.exploreTabId = tabs[0].id;
+          tabReset = true;
         }
-        if (this.view === "explore") this.render();
+        if (tabReset) {
+          this._reloadExplore(false);
+        } else if (this.view === "explore") {
+          this.render();
+        }
       } catch (_) {}
     }
 
@@ -540,58 +628,60 @@
     async _fetchExplorePage(page, force, opts) {
       const src = this.exploreSource;
       if (!src) return;
+      const tabId = this.exploreTabId;
       const p = Number(page) > 0 ? Number(page) : 1;
       const appendMode = p > 1 && this.exploreItems.length > 0;
       const epoch = ++this.exploreEpoch;
       this.exploreLoading = true;
       this.exploreError = "";
-      if (p === 1 && !force && this.exploreTabId !== "app:recommend" && !this.exploreTabId.startsWith("app:rank:")) {
+      if (p === 1 && !force && tabId !== "app:recommend" && !tabId.startsWith("app:rank:")) {
         try {
-          const catParam = this.exploreTabId.startsWith("local:") ? "" : this.exploreTabId;
+          const catParam = tabId.startsWith("local:") ? "" : tabId;
           const cached = await API.rpc("cached", { source: src, category: catParam });
-          if (epoch === this.exploreEpoch && cached && Array.isArray(cached.items) && cached.items.length > 0 && this.exploreItems.length === 0) {
+          if (epoch === this.exploreEpoch && src === this.exploreSource && cached && Array.isArray(cached.items) && cached.items.length > 0 && this.exploreItems.length === 0) {
             this.exploreItems = this._filterLocalCat(cached.items.map(normalizeDrama));
             this.render(opts);
           }
         } catch (_) {}
-      } else if (p === 1 && !force && this.exploreTabId === "app:recommend") {
+      } else if (p === 1 && !force && tabId === "app:recommend") {
         try {
           const cachedRec = await API.rpc("cachedRecommendations", { category: "find_drama" });
-          if (epoch === this.exploreEpoch && cachedRec && Array.isArray(cachedRec.items) && cachedRec.items.length > 0 && this.exploreItems.length === 0) {
+          if (epoch === this.exploreEpoch && src === this.exploreSource && cachedRec && Array.isArray(cachedRec.items) && cachedRec.items.length > 0 && this.exploreItems.length === 0) {
             this.exploreItems = cachedRec.items.map(normalizeDrama);
             this.render(opts);
           }
         } catch (_) {}
       }
+      if (epoch !== this.exploreEpoch || src !== this.exploreSource) return;
       if (!appendMode || !this._updateGridPaginationDOM("explore", false)) {
         this.render(opts);
       }
 
       try {
         let res = null;
-        if (this.exploreTabId === "app:recommend") {
+        if (tabId === "app:recommend") {
           res = await API.rpc("recommendations", {
             category: "find_drama",
-            command: page > 1 ? "more" : "",
+            command: p > 1 ? "more" : "",
             force: !!force,
             session: "recommendations-find_drama"
           });
-          if (epoch !== this.exploreEpoch) return;
+          if (epoch !== this.exploreEpoch || src !== this.exploreSource) return;
           const list = (res.items || []).map(normalizeDrama);
           list.forEach((d) => this.exploreLibrary.set(d.id, d));
           this.exploreItems = list;
           this.exploreHasMore = !!res.hasMore;
-          this.explorePage = page;
+          this.explorePage = p;
           this.exploreWarning = res.warning || "";
-        } else if (this.exploreTabId.startsWith("app:rank:")) {
-          const boardId = this.exploreTabId.slice("app:rank:".length);
+        } else if (tabId.startsWith("app:rank:")) {
+          const boardId = tabId.slice("app:rank:".length);
           res = await API.rpc("rankings", {
             board: boardId,
-            page,
+            page: p,
             force: !!force
           });
-          if (epoch !== this.exploreEpoch) return;
-          if (page === 1) this.exploreRanks.clear();
+          if (epoch !== this.exploreEpoch || src !== this.exploreSource) return;
+          if (p === 1) this.exploreRanks.clear();
           const dramas = [];
           for (const row of res.items || []) {
             if (row && row.drama) {
@@ -601,31 +691,31 @@
               dramas.push(d);
             }
           }
-          this.exploreItems = this._mergeUniqueDramas(page === 1 ? [] : this.exploreItems, dramas);
+          this.exploreItems = this._mergeUniqueDramas(p === 1 ? [] : this.exploreItems, dramas);
           this.exploreHasMore = !!res.hasMore;
-          this.explorePage = page;
+          this.explorePage = p;
           this.exploreWarning = res.warning || "";
         } else {
-          const catParam = this.exploreTabId.startsWith("local:") ? "" : this.exploreTabId;
+          const catParam = tabId.startsWith("local:") ? "" : tabId;
           res = await API.rpc("catalog", {
             source: src,
             category: catParam,
-            page,
+            page: p,
             query: "",
             force: !!force,
             session: `catalog-${src}`
           });
-          if (epoch !== this.exploreEpoch) return;
+          if (epoch !== this.exploreEpoch || src !== this.exploreSource) return;
           const dramas = (res.items || []).map(normalizeDrama);
           dramas.forEach((d) => this.exploreLibrary.set(d.id, d));
           const filtered = this._filterLocalCat(dramas);
-          this.exploreItems = this._mergeUniqueDramas(page === 1 ? [] : this.exploreItems, filtered);
+          this.exploreItems = this._mergeUniqueDramas(p === 1 ? [] : this.exploreItems, filtered);
           this.exploreHasMore = !!res.hasMore;
-          this.explorePage = page;
+          this.explorePage = p;
           this.exploreWarning = res.warning || "";
         }
       } catch (err) {
-        if (epoch !== this.exploreEpoch) return;
+        if (epoch !== this.exploreEpoch || src !== this.exploreSource) return;
         this.exploreError = err.message || "加载内容失败";
       } finally {
         if (epoch === this.exploreEpoch) {
@@ -661,9 +751,14 @@
     async runSearch(query, page) {
       const raw = String(query != null ? query : this.searchQuery).trim();
       const q = raw === "[object Object]" ? "" : raw;
+      const p = Number(page) > 0 ? Number(page) : 1;
+      if (p > 1 && this.searchLoading) return;
       this.searchQuery = q;
+      this.submittedSearchQuery = q;
       clearTimeout(this.suggestTimer);
+      this.suggestEpoch++;
       const epoch = ++this.searchEpoch;
+      const sEpoch = this.stateEpoch;
       if (!q) {
         this.searchSubmitted = false;
         this.searchSuggestions = [];
@@ -673,8 +768,6 @@
         this.render();
         return;
       }
-      const p = Number(page) > 0 ? Number(page) : 1;
-      if (p > 1 && this.searchLoading) return;
       const appendMode = p > 1 && this.searchItems.length > 0;
       this.searchSubmitted = true;
       this.searchSuggestions = [];
@@ -685,11 +778,13 @@
         this.render({ resetScroll: p === 1 });
       }
 
-      API.updateUserSettings({ rememberSearch: q })
-        .then((res) => {
-          if (res && res.state) this.state = res.state;
-        })
-        .catch(() => {});
+      if (p === 1) {
+        API.updateUserSettings({ rememberSearch: q })
+          .then((res) => {
+            if (res && res.state && sEpoch === this.stateEpoch) this.state = res.state;
+          })
+          .catch(() => {});
+      }
 
       const src = this.state.source;
       const srcInfo = this._sourceObj(src);
@@ -702,7 +797,7 @@
           force: false,
           session: `catalog-${src}-search`
         });
-        if (epoch !== this.searchEpoch) return;
+        if (epoch !== this.searchEpoch || !this.state || src !== this.state.source) return;
         let items = (res.items || []).map(normalizeDrama);
         if (!srcInfo.onlineSearch && items.length === 0 && this.exploreLibrary.size > 0) {
           items = [...this.exploreLibrary.values()].filter((d) => matchesQuery(d, q));
@@ -712,13 +807,17 @@
         this.searchHasMore = !!(srcInfo.onlineSearch && res.hasMore);
         this.searchWarning = res.warning || "";
       } catch (err) {
-        if (epoch !== this.searchEpoch) return;
-        const localFallback = [...this.exploreLibrary.values()].filter((d) => matchesQuery(d, q));
-        if (localFallback.length > 0) {
-          this.searchItems = localFallback;
-          this.searchWarning = `在线搜索受限，已显示本地缓存匹配结果 (${err.message})`;
+        if (epoch !== this.searchEpoch || !this.state || src !== this.state.source) return;
+        if (p === 1) {
+          const localFallback = [...this.exploreLibrary.values()].filter((d) => matchesQuery(d, q));
+          if (localFallback.length > 0) {
+            this.searchItems = localFallback;
+            this.searchWarning = `在线搜索受限，已显示本地缓存匹配结果 (${err.message})`;
+          } else {
+            this.searchWarning = err.message || "搜索失败";
+          }
         } else {
-          this.searchWarning = err.message || "搜索失败";
+          this.searchWarning = err.message || "加载更多结果失败";
         }
         this.searchHasMore = false;
       } finally {
@@ -733,8 +832,10 @@
 
     _triggerSuggestions(q) {
       clearTimeout(this.suggestTimer);
+      const sugEpoch = ++this.suggestEpoch;
       const trimmed = String(q || "").trim();
-      if (!trimmed || this.state.source !== "hongguo") {
+      const src = this.state ? this.state.source : "";
+      if (!trimmed || src !== "hongguo") {
         this.searchSuggestions = [];
         this._renderSuggestionsDOM();
         return;
@@ -745,7 +846,13 @@
             query: trimmed,
             session: "suggestions"
           });
-          if (this.searchQuery.trim() === trimmed && !this.searchSubmitted) {
+          if (
+            sugEpoch === this.suggestEpoch &&
+            this.state &&
+            this.state.source === src &&
+            this.searchQuery.trim() === trimmed &&
+            !this.searchSubmitted
+          ) {
             const rawItems = Array.isArray(res.items) ? res.items : [];
             this.searchSuggestions = rawItems
               .map((item) => (typeof item === "string" ? item : (item && item.name) || ""))
@@ -884,6 +991,7 @@
       this.detailEpoch++;
       this._releaseDetailPreload();
       this.detailOpen = false;
+      this._renderedDetailId = "";
       const root = document.getElementById("detail-root");
       root.classList.add("hidden");
       root.innerHTML = "";
@@ -892,10 +1000,14 @@
     _renderDetailOverlay() {
       const root = document.getElementById("detail-root");
       if (!this.detailOpen || !this.detailDrama) {
+        this._renderedDetailId = "";
         root.classList.add("hidden");
         root.innerHTML = "";
         return;
       }
+      const prevDetailScroll = root.querySelector(".detail-scroll");
+      const sameDrama = this._renderedDetailId === this.detailDrama.id;
+      const savedDetailScrollTop = sameDrama && prevDetailScroll ? prevDetailScroll.scrollTop : 0;
       root.classList.remove("hidden");
       const d = this.detailDrama;
       const cover = coverURL(d, false);
@@ -1064,6 +1176,11 @@
           this._startPlayback(this.detailDrama, this.detailEpisodes, num, pos, false);
         };
       });
+      const nextDetailScroll = root.querySelector(".detail-scroll");
+      if (nextDetailScroll && savedDetailScrollTop > 0) {
+        nextDetailScroll.scrollTop = savedDetailScrollTop;
+      }
+      this._renderedDetailId = d.id;
       CoverHydrator.scan(root);
     }
 
@@ -1086,12 +1203,19 @@
         forceLocal: !!forceLocal,
         initialPlan,
         onStateUpdate: (nextState) => {
+          if (!this.state || this.state.locked) return;
           this.state = nextState;
-          if (this.detailOpen) this._renderDetailOverlay();
-          this.render();
+          if (!Player.active) {
+            if (this.detailOpen) this._renderDetailOverlay();
+            this.render();
+          }
         },
         onEpisodeChange: () => {
+          if (this.detailOpen && !Player.active) this._renderDetailOverlay();
+        },
+        onClose: () => {
           if (this.detailOpen) this._renderDetailOverlay();
+          this.render();
         }
       });
     }
@@ -1225,9 +1349,21 @@
 
     async _refreshDownloadsOnce() {
       if (!this.state || this.state.locked || !this.state.canDownload) return;
+      if (this._downloadsRefreshing) return;
+      this._downloadsRefreshing = true;
       try {
+        const prevDetailDlSig =
+          this.detailOpen && this.detailDrama
+            ? [...this._downloadedEpisodeSet(this.detailDrama.id)].sort((a, b) => a - b).join(",")
+            : "";
         const res = await API.rpc("downloads");
-        this.downloadJobs = Array.isArray(res.jobs) ? res.jobs : [];
+        const jobs = Array.isArray(res.jobs) ? res.jobs : [];
+        const sig = jobs
+          .map((j) => `${j.id}:${j.state}:${Math.round((Number(j.progress) || 0) * 100)}:${Number(j.bytes) || 0}:${j.error || ""}`)
+          .join("|");
+        const jobsChanged = sig !== this._lastDownloadsSig;
+        this._lastDownloadsSig = sig;
+        this.downloadJobs = jobs;
         const hasRunning = this.downloadJobs.some((j) =>
           ["queued", "downloading", "converting", "removing"].includes(j.state)
         );
@@ -1236,9 +1372,17 @@
         } else {
           this._stopDownloadsPolling();
         }
-        if (this.view === "downloads") this.render();
-        if (this.detailOpen) this._renderDetailOverlay();
-      } catch (_) {}
+        if (this.view === "downloads" && jobsChanged) this.render();
+        if (this.detailOpen && this.detailDrama) {
+          const nextDetailDlSig = [...this._downloadedEpisodeSet(this.detailDrama.id)].sort((a, b) => a - b).join(",");
+          if (nextDetailDlSig !== prevDetailDlSig) {
+            this._renderDetailOverlay();
+          }
+        }
+      } catch (_) {
+      } finally {
+        this._downloadsRefreshing = false;
+      }
     }
 
     _startDownloadsPolling() {
@@ -1366,8 +1510,12 @@
       if (lockBtn) {
         lockBtn.onclick = async () => {
           this._closeModal();
-          const res = await API.lockProfile();
-          if (res.state) this.setState(res.state);
+          try {
+            const res = await API.lockProfile();
+            if (res && res.state) this.setState(res.state);
+          } catch (err) {
+            toast(err.message || "锁定失败");
+          }
         };
       }
       modal.querySelector("#usr-manage-btn").onclick = () => {
@@ -1496,29 +1644,42 @@
       this.render();
     }
 
+    _isEditingFormInput() {
+      const el = document.activeElement;
+      if (!el) return false;
+      const tag = el.tagName;
+      return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+    }
+
     async _loadSettingsAuxiliary() {
       if (!this.state || this.state.locked) return;
+      const sEpoch = this.stateEpoch;
       if (this.state.profile && this.state.profile.admin) {
         API.rpc("resourceSettings")
           .then((r) => {
+            if (sEpoch !== this.stateEpoch) return;
             this.resourceSettings = r;
-            if (this.view === "settings") this.render();
+            if (this.view === "settings" && !this._isEditingFormInput()) this.render();
           })
           .catch(() => {});
       }
       if (this.state.canDownload) {
         API.rpc("storage")
           .then((s) => {
+            if (sEpoch !== this.stateEpoch) return;
             this.storageInfo = s;
-            if (this.view === "settings") this.render();
+            if (this.view === "settings" && (this.settingsTab === "download" || this.settingsTab === "diagnostics") && !this._isEditingFormInput()) {
+              this.render();
+            }
           })
           .catch(() => {});
       }
       if (this.settingsTab === "diagnostics") {
         API.getLogs()
           .then((l) => {
+            if (sEpoch !== this.stateEpoch) return;
             this.logLines = l.lines || [];
-            if (this.view === "settings" && this.settingsTab === "diagnostics") this.render();
+            if (this.view === "settings" && this.settingsTab === "diagnostics" && !this._isEditingFormInput()) this.render();
           })
           .catch(() => {});
       }
@@ -1759,8 +1920,8 @@
         };
       }
 
-      const usrBtn = appRoot.querySelector("#sidebar-user-btn") || appRoot.querySelector("#top-user-btn");
-      if (usrBtn) usrBtn.onclick = () => this._openUserSwitcherModal();
+      const sideUsr = appRoot.querySelector("#sidebar-user-btn");
+      if (sideUsr) sideUsr.onclick = () => this._openUserSwitcherModal();
       const topUsr = appRoot.querySelector("#top-user-btn");
       if (topUsr) topUsr.onclick = () => this._openUserSwitcherModal();
 
@@ -2901,13 +3062,15 @@
       const expMore = container.querySelector("#exp-more-btn");
       if (expMore) expMore.onclick = () => this._loadMoreExplore();
       const searchMore = container.querySelector("#search-more-btn");
-      if (searchMore) searchMore.onclick = () => this.runSearch(this.searchQuery, this.searchPage + 1);
+      if (searchMore) searchMore.onclick = () => this.runSearch(this.submittedSearchQuery, this.searchPage + 1);
 
       const loadNext =
         this.view === "explore" && this.exploreHasMore && !this.exploreLoading
           ? () => this._loadMoreExplore()
-          : this.view === "search" && this.searchHasMore && !this.searchLoading && this.searchItems.length > 0
-          ? () => this.runSearch(this.searchQuery, this.searchPage + 1)
+          : this.view === "search" && this.searchHasMore && !this.searchLoading && this.searchItems.length > 0 && this.submittedSearchQuery
+          ? () => {
+              if (!this.searchLoading) this.runSearch(this.submittedSearchQuery, this.searchPage + 1);
+            }
           : null;
       container.onscroll = loadNext
         ? () => {
@@ -2945,8 +3108,11 @@
             )
             .join("");
           this._bindCardElements(frag);
-          grid.append(...frag.children);
-          CoverHydrator.scan(grid);
+          const addedEls = [...frag.children];
+          grid.append(...addedEls);
+          for (const el of addedEls) {
+            CoverHydrator.scan(el);
+          }
         }
       }
 
@@ -2991,6 +3157,10 @@
         }
         searchInp.oninput = () => {
           this.searchQuery = searchInp.value;
+          if (this.searchLoading) {
+            this.searchEpoch++;
+            this.searchLoading = false;
+          }
           this.searchSubmitted = false;
           this._triggerSuggestions(this.searchQuery);
         };
@@ -3023,25 +3193,30 @@
       const clrRecent = container.querySelector("#clear-recent-btn");
       if (clrRecent) {
         clrRecent.onclick = async () => {
-          const res = await API.updateUserSettings({ clearRecentSearches: true });
-          if (res.state) this.setState(res.state);
+          try {
+            const res = await API.updateUserSettings({ clearRecentSearches: true });
+            if (res.state) this.setState(res.state);
+          } catch (err) {
+            toast(err.message);
+          }
         };
       }
 
       const folCheck = container.querySelector("#fol-check-btn");
       if (folCheck) {
         folCheck.onclick = async () => {
+          const sEpoch = this.stateEpoch;
           this.followChecking = true;
           this.render();
           try {
             const res = await API.checkFollowUpdates();
-            if (res.state) this.state = res.state;
+            if (res.state && sEpoch === this.stateEpoch) this.state = res.state;
             toast(res.updated > 0 ? `发现 ${res.updated} 部追剧有新集数更新` : "所有追剧均已是最新状态");
           } catch (err) {
             toast(err.message);
           } finally {
             this.followChecking = false;
-            this.render();
+            if (this.view === "following") this.render();
           }
         };
       }
@@ -3057,11 +3232,15 @@
       if (folUnf) {
         folUnf.onclick = async () => {
           const ids = [...this.followSelected];
-          const res = await API.unfollowBatch(ids);
-          this.followSelected.clear();
-          this.followBatchMode = false;
-          if (res.state) this.setState(res.state);
-          toast(`已取消 ${ids.length} 部追剧`);
+          try {
+            const res = await API.unfollowBatch(ids);
+            this.followSelected.clear();
+            this.followBatchMode = false;
+            if (res.state) this.setState(res.state);
+            toast(`已取消 ${ids.length} 部追剧`);
+          } catch (err) {
+            toast(err.message);
+          }
         };
       }
       const folInp = container.querySelector("#fol-filter-inp");
@@ -3090,10 +3269,14 @@
       const histDelSel = container.querySelector("#hist-del-sel");
       if (histDelSel) {
         histDelSel.onclick = async () => {
-          const res = await API.deleteHistory([...this.historySelected]);
-          this.historySelected.clear();
-          this.historyBatchMode = false;
-          if (res.state) this.setState(res.state);
+          try {
+            const res = await API.deleteHistory([...this.historySelected]);
+            this.historySelected.clear();
+            this.historyBatchMode = false;
+            if (res.state) this.setState(res.state);
+          } catch (err) {
+            toast(err.message);
+          }
         };
       }
       const histClr = container.querySelector("#hist-clear-listed");
@@ -3101,9 +3284,13 @@
         histClr.onclick = async () => {
           const listedIds = [...container.querySelectorAll("[data-card-id]")].map((el) => el.getAttribute("data-card-id"));
           if (listedIds.length === 0) return;
-          const res = await API.deleteHistory(listedIds);
-          if (res.state) this.setState(res.state);
-          toast("已清空当前列表记录");
+          try {
+            const res = await API.deleteHistory(listedIds);
+            if (res.state) this.setState(res.state);
+            toast("已清空当前列表记录");
+          } catch (err) {
+            toast(err.message);
+          }
         };
       }
       const histInp = container.querySelector("#hist-filter-inp");
@@ -3151,16 +3338,20 @@
       container.querySelectorAll("[data-col-merge]").forEach((b) => {
         b.onclick = async () => {
           const dramaId = b.getAttribute("data-col-merge");
+          if (!dramaId || this._mergingDramas.has(dramaId)) return;
           const jobs = this.downloadJobs
             .filter((j) => j.state === "completed" && j.drama && j.drama.id === dramaId)
             .sort((x, y) => (Number(x.index) || 0) - (Number(y.index) || 0));
           if (jobs.length < 2) return;
+          this._mergingDramas.add(dramaId);
           toast(`正在无损合并 ${jobs.length} 集视频，请稍候...`);
           try {
             await API.mergeDownloads(jobs.map((j) => j.id));
             toast("合并完成，已触发浏览器下载");
           } catch (err) {
             toast(err.message);
+          } finally {
+            this._mergingDramas.delete(dramaId);
           }
         };
       });
@@ -3169,9 +3360,13 @@
           const dramaId = b.getAttribute("data-col-del");
           const jobIds = this.downloadJobs.filter((j) => j.drama && j.drama.id === dramaId).map((j) => j.id);
           if (jobIds.length === 0) return;
-          await API.rpc("controlDownloadBatch", { jobIds, command: "remove" }).catch((e) => toast(e.message));
-          await this._refreshDownloadsOnce();
-          toast("已删除离线剧集");
+          try {
+            await API.rpc("controlDownloadBatch", { jobIds, command: "remove" });
+            await this._refreshDownloadsOnce();
+            toast("已删除离线剧集");
+          } catch (e) {
+            toast(e.message || "删除失败");
+          }
         };
       });
       container.querySelectorAll("[data-local-play]").forEach((b) => {
@@ -3203,8 +3398,12 @@
       container.querySelectorAll("[data-gset]").forEach((sel) => {
         sel.onchange = async () => {
           const key = sel.getAttribute("data-gset");
-          const res = await API.updateGlobalSettings({ [key]: sel.value });
-          if (res.state) this.setState(res.state);
+          try {
+            const res = await API.updateGlobalSettings({ [key]: sel.value });
+            if (res.state) this.setState(res.state);
+          } catch (err) {
+            toast(err.message);
+          }
         };
       });
       container.querySelectorAll("[data-gtoggle]").forEach((sw) => {
@@ -3220,33 +3419,47 @@
       });
       container.querySelectorAll("[data-color-pick]").forEach((sw) => {
         sw.onclick = async () => {
-          const res = await API.updateGlobalSettings({ themeColor: sw.getAttribute("data-color-pick") });
-          if (res.state) this.setState(res.state);
+          try {
+            const res = await API.updateGlobalSettings({ themeColor: sw.getAttribute("data-color-pick") });
+            if (res.state) this.setState(res.state);
+          } catch (err) {
+            toast(err.message);
+          }
         };
       });
       container.querySelectorAll("[data-pb-num]").forEach((sel) => {
         sel.onchange = async () => {
           const key = sel.getAttribute("data-pb-num");
-          const res = await API.updateUserSettings({ playback: { [key]: Number(sel.value) } });
-          if (res.state) this.setState(res.state);
+          try {
+            const res = await API.updateUserSettings({ playback: { [key]: Number(sel.value) } });
+            if (res.state) this.setState(res.state);
+          } catch (err) {
+            toast(err.message);
+          }
         };
       });
       container.querySelectorAll("[data-pb-bool]").forEach((sw) => {
         sw.onclick = async () => {
           const key = sw.getAttribute("data-pb-bool");
           const cur = (this.state.playback || {})[key] !== false;
-          const res = await API.updateUserSettings({ playback: { [key]: !cur } });
-          if (res.state) this.setState(res.state);
+          try {
+            const res = await API.updateUserSettings({ playback: { [key]: !cur } });
+            if (res.state) this.setState(res.state);
+          } catch (err) {
+            toast(err.message);
+          }
         };
       });
       const checkAllBtn = document.getElementById("checkAllSourcesBtn");
       if (checkAllBtn) {
         checkAllBtn.onclick = async () => {
           if (this.checkingSources) return;
+          const sEpoch = this.stateEpoch;
           this.checkingSources = true;
           this.render();
           try {
             const res = await API.checkSources();
+            if (sEpoch !== this.stateEpoch) return;
             const map = {};
             const list = Array.isArray(res.results) ? res.results : [];
             for (const item of list) {
@@ -3259,7 +3472,7 @@
             toast(`站源检测失败：${err.message || err}`);
           } finally {
             this.checkingSources = false;
-            this.render();
+            if (this.view === "settings" && this.settingsTab === "sources") this.render();
           }
         };
       }
@@ -3393,6 +3606,8 @@
             toast("备份数据恢复成功");
           } catch (err) {
             toast(err.message || "备份导入失败");
+          } finally {
+            backupFile.value = "";
           }
         };
       }
@@ -3411,9 +3626,13 @@
       const clrLog = container.querySelector("#diag-clear-log");
       if (clrLog) {
         clrLog.onclick = async () => {
-          await API.clearLogs().catch(() => {});
-          this._loadSettingsAuxiliary();
-          toast("已清空内存日志");
+          try {
+            await API.clearLogs();
+            this._loadSettingsAuxiliary();
+            toast("已清空内存日志");
+          } catch (err) {
+            toast(err.message || "清空日志失败");
+          }
         };
       }
     }

@@ -78,7 +78,9 @@ func newNativeCoverCache(directory string, downloader *Downloader) *nativeCoverC
 		cache.entries[key] = nativeCoverEntry{size: info.Size(), updatedAt: info.ModTime(), usedAt: info.ModTime()}
 		cache.size += info.Size()
 	}
-	cache.prune("")
+	for _, evicted := range cache.pruneLocked("") {
+		_ = os.Remove(evicted)
+	}
 	return cache
 }
 
@@ -164,37 +166,49 @@ func (cache *nativeCoverCache) fetch(key string, drama nativeDrama, referer, fal
 	defer cancel()
 	var data []byte
 	var err error
-	select {
-	case cache.slots <- struct{}{}:
-		data, err = cache.download(ctx, drama.Cover, referer)
-		<-cache.slots
-	case <-ctx.Done():
-		err = ctx.Err()
-	}
+	func() {
+		select {
+		case cache.slots <- struct{}{}:
+			defer func() { <-cache.slots }()
+			data, err = cache.download(ctx, drama.Cover, referer)
+		case <-ctx.Done():
+			err = ctx.Err()
+		}
+	}()
 	path := filepath.Join(cache.directory, key+".img")
-	cache.mu.Lock()
-	defer cache.mu.Unlock()
 	if err == nil {
 		err = writeNativeCacheFile(path, data)
+	}
+	var evicted []string
+	var finalErr error
+	func() {
+		cache.mu.Lock()
+		defer func() {
+			delete(cache.pending, key)
+			close(call.done)
+			cache.mu.Unlock()
+		}()
 		if err == nil {
 			cache.size -= cache.entries[key].size
 			now := time.Now()
 			cache.entries[key] = nativeCoverEntry{size: int64(len(data)), updatedAt: now, usedAt: now}
 			cache.size += int64(len(data))
-			cache.prune(key)
+			evicted = cache.pruneLocked(key)
 			call.path = path
 		}
-	}
-	if err != nil && fallback != "" {
-		if _, statErr := os.Stat(fallback); statErr == nil {
-			call.path, err = fallback, nil
+		if err != nil && fallback != "" {
+			if _, statErr := os.Stat(fallback); statErr == nil {
+				call.path, err = fallback, nil
+			}
 		}
+		call.err = err
+		finalErr = err
+	}()
+	for _, oldPath := range evicted {
+		_ = os.Remove(oldPath)
 	}
-	call.err = err
-	delete(cache.pending, key)
-	close(call.done)
-	if err != nil {
-		cache.downloader.recordDiagnostic(diagnosticEvent{Event: "cover_failed", Source: drama.Source, DramaID: drama.ID, Message: err.Error()})
+	if finalErr != nil {
+		cache.downloader.recordDiagnostic(diagnosticEvent{Event: "cover_failed", Source: drama.Source, DramaID: drama.ID, Message: finalErr.Error()})
 	}
 }
 
@@ -295,9 +309,9 @@ func nativeIsCoverImage(data []byte) bool {
 	return false
 }
 
-func (cache *nativeCoverCache) prune(keep string) {
+func (cache *nativeCoverCache) pruneLocked(keep string) []string {
 	if cache.size <= cache.limit && len(cache.entries) <= nativeCoverCacheEntries {
-		return
+		return nil
 	}
 	keys := make([]string, 0, len(cache.entries))
 	for key := range cache.entries {
@@ -306,13 +320,14 @@ func (cache *nativeCoverCache) prune(keep string) {
 		}
 	}
 	sort.Slice(keys, func(i, j int) bool { return cache.entries[keys[i]].usedAt.Before(cache.entries[keys[j]].usedAt) })
+	var evicted []string
 	for _, key := range keys {
 		if cache.size <= cache.limit && len(cache.entries) <= nativeCoverCacheEntries {
 			break
 		}
-		if err := os.Remove(filepath.Join(cache.directory, key+".img")); err == nil || errors.Is(err, os.ErrNotExist) {
-			cache.size -= cache.entries[key].size
-			delete(cache.entries, key)
-		}
+		evicted = append(evicted, filepath.Join(cache.directory, key+".img"))
+		cache.size -= cache.entries[key].size
+		delete(cache.entries, key)
 	}
+	return evicted
 }

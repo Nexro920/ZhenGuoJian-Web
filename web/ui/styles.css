@@ -109,6 +109,12 @@ body {
 }
 
 input,
+textarea {
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+input,
 textarea,
 select,
 button {
@@ -1596,6 +1602,10 @@ html[data-layout="phone"] .modal-footer {
   text-align: center;
 }
 
+.player-center-state.is-loading {
+  pointer-events: none;
+}
+
 .player-top-bar {
   position: absolute;
   top: 0;
@@ -1625,7 +1635,9 @@ html[data-layout="phone"] .modal-footer {
 }
 
 .player-shell.controls-hidden .player-top-bar,
-.player-shell.controls-hidden .player-bottom-bar {
+.player-shell.controls-hidden .player-bottom-bar,
+.player-shell.locked .player-top-bar,
+.player-shell.locked .player-bottom-bar {
   opacity: 0;
   pointer-events: none;
 }
@@ -2032,10 +2044,12 @@ html[data-layout="phone"] .player-shell.fs-rotated-landscape .player-ctrl-right,
 }
 
 @media (max-height: 540px) and (orientation: landscape) {
-  .player-top-bar {
+  .player-top-bar,
+  html[data-layout="phone"] .player-top-bar {
     padding: calc(8px + env(safe-area-inset-top, 0px)) calc(16px + env(safe-area-inset-right, 0px)) 18px calc(16px + env(safe-area-inset-left, 0px));
   }
-  .player-bottom-bar {
+  .player-bottom-bar,
+  html[data-layout="phone"] .player-bottom-bar {
     padding: 18px calc(16px + env(safe-area-inset-right, 0px)) calc(10px + env(safe-area-inset-bottom, 0px)) calc(16px + env(safe-area-inset-left, 0px));
   }
   .p-eps-btn {
@@ -2047,7 +2061,8 @@ html[data-layout="phone"] .player-shell.fs-rotated-landscape .player-ctrl-right,
   .player-side-panel {
     display: none;
   }
-  .player-shell.mobile-eps-open .player-side-panel {
+  .player-shell.mobile-eps-open .player-side-panel,
+  html[data-layout="phone"] .player-shell.mobile-eps-open .player-side-panel {
     display: flex;
     position: absolute;
     top: 0;
