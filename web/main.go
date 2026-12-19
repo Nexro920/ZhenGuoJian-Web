@@ -258,6 +258,58 @@ func openBrowserURL(targetURL string) {
 	_ = cmd.Start()
 }
 
+type instanceLockInfo struct {
+	PID  int `json:"pid"`
+	Port int `json:"port"`
+}
+
+func acquireDataDirLock(dataDir string, actualPort int) (string, func(), error) {
+	if err := os.MkdirAll(dataDir, 0700); err != nil {
+		return "", nil, err
+	}
+	lockPath := filepath.Join(dataDir, "instance.lock")
+	payload, _ := json.Marshal(instanceLockInfo{
+		PID:  os.Getpid(),
+		Port: actualPort,
+	})
+
+	for attempt := 0; attempt < 2; attempt++ {
+		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err == nil {
+			_, wErr := f.Write(payload)
+			cErr := f.Close()
+			if wErr != nil || cErr != nil {
+				_ = os.Remove(lockPath)
+				if wErr != nil {
+					return "", nil, wErr
+				}
+				return "", nil, cErr
+			}
+			released := false
+			return "", func() {
+				if !released {
+					released = true
+					_ = os.Remove(lockPath)
+				}
+			}, nil
+		}
+		if !os.IsExist(err) {
+			return "", nil, err
+		}
+		raw, rErr := os.ReadFile(lockPath)
+		if rErr == nil {
+			var info instanceLockInfo
+			if json.Unmarshal(raw, &info) == nil && info.Port > 0 {
+				if existingURL, ok := probeExistingInstance(fmt.Sprintf("127.0.0.1:%d", info.Port)); ok {
+					return existingURL, nil, nil
+				}
+			}
+		}
+		_ = os.Remove(lockPath)
+	}
+	return "", nil, errors.New("无法获取数据目录独占锁，请检查是否已有服务正在启动")
+}
+
 func main() {
 	var (
 		listenAddr    string
@@ -296,10 +348,6 @@ func main() {
 		fmt.Fprintf(os.Stderr, "解析数据目录失败: %v\n", err)
 		os.Exit(1)
 	}
-	if err := os.MkdirAll(absDataDir, 0700); err != nil {
-		fmt.Fprintf(os.Stderr, "创建数据目录失败: %v\n", err)
-		os.Exit(1)
-	}
 
 	if downloadsDir == "" {
 		downloadsDir = filepath.Join(absDataDir, "downloads")
@@ -307,10 +355,6 @@ func main() {
 	absDownloadsDir, err := filepath.Abs(downloadsDir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "解析下载目录失败: %v\n", err)
-		os.Exit(1)
-	}
-	if err := os.MkdirAll(absDownloadsDir, 0755); err != nil {
-		fmt.Fprintf(os.Stderr, "创建下载目录失败: %v\n", err)
 		os.Exit(1)
 	}
 
@@ -321,6 +365,36 @@ func main() {
 			fmt.Fprintf(os.Stderr, "解析 UI 目录失败: %v\n", err)
 			os.Exit(1)
 		}
+	}
+
+	// 先完成端口绑定与数据目录独占确认，再初始化核心、存储与清理临时目录，防止多实例冲突。
+	listener, actualListenAddr, err := listenWithFallback(listenAddr, !listenExplicit)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "监听地址 %s 失败: %v\n", listenAddr, err)
+		os.Exit(1)
+	}
+	actualPort := listener.Addr().(*net.TCPAddr).Port
+
+	existingURL, releaseDataLock, lockErr := acquireDataDirLock(absDataDir, actualPort)
+	if lockErr != nil {
+		_ = listener.Close()
+		fmt.Fprintf(os.Stderr, "数据目录独占初始化失败: %v\n", lockErr)
+		os.Exit(1)
+	}
+	if existingURL != "" {
+		_ = listener.Close()
+		fmt.Printf("检测到 %s 网页版已在运行（同数据目录）: %s\n", appDisplayName(), existingURL)
+		if autoOpen {
+			openBrowserURL(existingURL)
+		}
+		return
+	}
+	defer releaseDataLock()
+
+	if err := os.MkdirAll(absDownloadsDir, 0755); err != nil {
+		_ = listener.Close()
+		fmt.Fprintf(os.Stderr, "创建下载目录失败: %v\n", err)
+		os.Exit(1)
 	}
 
 	initReq, _ := json.Marshal(map[string]any{
@@ -334,6 +408,7 @@ func main() {
 		Error string `json:"error"`
 	}
 	if err := json.Unmarshal([]byte(initRaw), &initEnv); err != nil || !initEnv.OK {
+		_ = listener.Close()
 		msg := initEnv.Error
 		if msg == "" {
 			msg = initRaw
@@ -347,6 +422,7 @@ func main() {
 
 	store, err := openWebStore(absDataDir, diary)
 	if err != nil {
+		_ = listener.Close()
 		fmt.Fprintf(os.Stderr, "本地数据存储初始化失败: %v\n", err)
 		core.ShutdownEngine()
 		os.Exit(1)
@@ -358,13 +434,6 @@ func main() {
 
 	appServer := newWebAppServer(appVersion, disableImages, absUIDir, tempRoot, store, diary)
 
-	listener, actualListenAddr, err := listenWithFallback(listenAddr, !listenExplicit)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "监听地址 %s 失败: %v\n", listenAddr, err)
-		core.ShutdownEngine()
-		os.Exit(1)
-	}
-	actualPort := listener.Addr().(*net.TCPAddr).Port
 	if actualListenAddr != listenAddr {
 		fmt.Printf("提示: 地址 %s 已被占用，已自动切换至 %s\n", listenAddr, actualListenAddr)
 	}

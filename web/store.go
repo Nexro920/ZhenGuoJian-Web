@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"sort"
 	"strings"
@@ -364,6 +365,7 @@ type browserSession struct {
 
 type webStore struct {
 	mu           sync.Mutex
+	persistMu    sync.Mutex
 	files        *localFileStore
 	diary        *webDiary
 	profiles     []userProfile
@@ -639,7 +641,8 @@ func (ws *webStore) resolveSessionLocked(token string) (*browserSession, *userPr
 	if prof == nil {
 		prof = &ws.profiles[0]
 	}
-	unlocked := !(ws.forceLoginEnabledLocked() && prof.protected())
+	requirePin := prof.protected() && (ws.forceLoginEnabledLocked() || len(ws.profiles) > 1)
+	unlocked := !requirePin
 	sess = &browserSession{
 		profileID: prof.ID,
 		unlocked:  unlocked,
@@ -881,13 +884,6 @@ func (ws *webStore) switchProfile(token, targetID, pin string) (map[string]any, 
 				return nil, errors.New("密码不正确")
 			}
 			ws.pinFailures = 0
-		}
-		prevDefault := ws.defaultID
-		ws.defaultID = current.ID
-		if err := ws.saveUsersFileLocked(); err != nil {
-			ws.defaultID = prevDefault
-			ws.mu.Unlock()
-			return nil, err
 		}
 		ws.storeSessionLocked(token, &browserSession{
 			profileID: current.ID,
@@ -1425,15 +1421,46 @@ func (ws *webStore) markFollowRead(token, dramaID string, episodes int) {
 	_ = ws.files.writeJSON(fmt.Sprintf("users/%s/followStates.json", prof.ID), lib.followStates)
 }
 
+func cloneDramaMapSlice(items []map[string]any) []map[string]any {
+	out := make([]map[string]any, len(items))
+	for i, m := range items {
+		cp := make(map[string]any, len(m))
+		for k, v := range m {
+			cp[k] = v
+		}
+		out[i] = cp
+	}
+	return out
+}
+
+func cloneFollowStatesMap(src map[string]followStateRecord) map[string]followStateRecord {
+	out := make(map[string]followStateRecord, len(src))
+	for k, v := range src {
+		if v.ReadEpisodes != nil {
+			n := *v.ReadEpisodes
+			v.ReadEpisodes = &n
+		}
+		out[k] = v
+	}
+	return out
+}
+
 func (ws *webStore) observeDramaMetadata(drama map[string]any, markReadForToken string) {
-	id, _ := drama["id"].(string)
-	if id == "" {
+	if drama == nil {
 		return
 	}
-	eps := intFromAny(drama["episodes"])
-	ws.mu.Lock()
-	defer ws.mu.Unlock()
+	ws.observeDramaMetadataBatch([]map[string]any{drama}, markReadForToken)
+}
 
+func (ws *webStore) observeDramaMetadataBatch(dramas []map[string]any, markReadForToken string) {
+	if len(dramas) == 0 {
+		return
+	}
+
+	dirtyFavs := map[string]bool{}
+	dirtyFollows := map[string]bool{}
+
+	ws.mu.Lock()
 	var readerProfile string
 	if markReadForToken != "" {
 		sess, prof := ws.resolveSessionLocked(markReadForToken)
@@ -1442,36 +1469,80 @@ func (ws *webStore) observeDramaMetadata(drama map[string]any, markReadForToken 
 		}
 	}
 
-	for profID, lib := range ws.libraries {
-		favChanged := false
-		for i, fav := range lib.favorites {
-			if favID, _ := fav["id"].(string); favID == id {
-				merged := mergeDramaMaps(fav, drama)
-				lib.favorites[i] = merged
-				favChanged = true
-				break
+	for _, drama := range dramas {
+		if drama == nil {
+			continue
+		}
+		id, _ := drama["id"].(string)
+		if id == "" {
+			continue
+		}
+		eps := intFromAny(drama["episodes"])
+		for profID, lib := range ws.libraries {
+			for i, fav := range lib.favorites {
+				if favID, _ := fav["id"].(string); favID == id {
+					merged := mergeDramaMaps(fav, drama)
+					if !reflect.DeepEqual(fav, merged) {
+						lib.favorites[i] = merged
+						dirtyFavs[profID] = true
+					}
+					break
+				}
+			}
+			if st, ok := lib.followStates[id]; ok {
+				nextKnown := max(st.KnownEpisodes, eps)
+				readPtr := st.ReadEpisodes
+				if profID == readerProfile && nextKnown > 0 {
+					v := nextKnown
+					readPtr = &v
+				} else if readPtr == nil && nextKnown > 0 {
+					v := nextKnown
+					readPtr = &v
+				}
+				if nextKnown != st.KnownEpisodes || (readPtr != nil && (st.ReadEpisodes == nil || *readPtr != *st.ReadEpisodes)) {
+					st.KnownEpisodes = nextKnown
+					st.ReadEpisodes = readPtr
+					lib.followStates[id] = st
+					dirtyFollows[profID] = true
+				}
 			}
 		}
-		if favChanged {
-			_ = ws.files.writeJSON(fmt.Sprintf("users/%s/favorites.json", profID), lib.favorites)
+	}
+	ws.mu.Unlock()
+
+	if len(dirtyFavs) == 0 && len(dirtyFollows) == 0 {
+		return
+	}
+
+	type pendingWrite struct {
+		relPath string
+		payload any
+	}
+	ws.persistMu.Lock()
+	defer ws.persistMu.Unlock()
+
+	var writes []pendingWrite
+	ws.mu.Lock()
+	for profID := range dirtyFavs {
+		if lib := ws.libraries[profID]; lib != nil {
+			writes = append(writes, pendingWrite{
+				relPath: fmt.Sprintf("users/%s/favorites.json", profID),
+				payload: cloneDramaMapSlice(lib.favorites),
+			})
 		}
-		if st, ok := lib.followStates[id]; ok {
-			nextKnown := max(st.KnownEpisodes, eps)
-			readPtr := st.ReadEpisodes
-			if profID == readerProfile && nextKnown > 0 {
-				v := nextKnown
-				readPtr = &v
-			} else if readPtr == nil && nextKnown > 0 {
-				v := nextKnown
-				readPtr = &v
-			}
-			if nextKnown != st.KnownEpisodes || (readPtr != nil && (st.ReadEpisodes == nil || *readPtr != *st.ReadEpisodes)) {
-				st.KnownEpisodes = nextKnown
-				st.ReadEpisodes = readPtr
-				lib.followStates[id] = st
-				_ = ws.files.writeJSON(fmt.Sprintf("users/%s/followStates.json", profID), lib.followStates)
-			}
+	}
+	for profID := range dirtyFollows {
+		if lib := ws.libraries[profID]; lib != nil {
+			writes = append(writes, pendingWrite{
+				relPath: fmt.Sprintf("users/%s/followStates.json", profID),
+				payload: cloneFollowStatesMap(lib.followStates),
+			})
 		}
+	}
+	ws.mu.Unlock()
+
+	for _, w := range writes {
+		_ = ws.files.writeJSON(w.relPath, w.payload)
 	}
 }
 

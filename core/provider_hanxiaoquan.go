@@ -154,11 +154,15 @@ func parseHanxiaoquanCards(body string) []Drama {
 	return items
 }
 
+var reHanxiaoquanListPage = regexp.MustCompile(`(?is)/hxq/([^/"'\s<>-]+)-(\d+)\.html`)
+
 func hanxiaoquanPageCount(body, category string, page, count int) int {
-	pattern := regexp.MustCompile(fmt.Sprintf(`(?is)/hxq/%s-(\d+)\.html`, regexp.QuoteMeta(category)))
 	maxPage := page
-	for _, match := range pattern.FindAllStringSubmatch(body, -1) {
-		if value, err := strconv.Atoi(match[1]); err == nil && value > maxPage && value < 100000 {
+	for _, match := range reHanxiaoquanListPage.FindAllStringSubmatch(body, -1) {
+		if !strings.EqualFold(match[1], category) {
+			continue
+		}
+		if value, err := strconv.Atoi(match[2]); err == nil && value > maxPage && value < 100000 {
 			maxPage = value
 		}
 	}

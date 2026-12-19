@@ -40,10 +40,16 @@ type hongguoCatalogState struct {
 	Feeds            map[string]hongguoCatalogCursor `json:"feeds"`
 }
 
+type hongguoDeviceCall struct {
+	done chan struct{}
+	err  error
+}
+
 type hongguoAppClient struct {
 	mu                  sync.Mutex
-	catalogMu           sync.Mutex
+	catalogGate         chan struct{}
 	deviceMu            sync.Mutex
+	devicePending       [2]*hongguoDeviceCall
 	registerPausedUntil time.Time
 	registerPauseErr    error
 	baseURL             string
@@ -65,7 +71,8 @@ type hongguoAppClient struct {
 func (downloader *Downloader) hongguoClient() *hongguoAppClient {
 	downloader.hongguoOnce.Do(func() {
 		downloader.hongguo = &hongguoAppClient{
-			baseURL: hongguoAppBaseURL,
+			catalogGate: make(chan struct{}, 1),
+			baseURL:     hongguoAppBaseURL,
 			state: hongguoCatalogState{Version: 1, DeviceID: newHongguoDeviceID(), InstallID: newHongguoDeviceID(),
 				HelperDeviceID: newHongguoDeviceID(), HelperInstallID: newHongguoDeviceID(), Feeds: map[string]hongguoCatalogCursor{}},
 			details: map[string]hongguoDetailEntry{}, pending: map[string]*hongguoDetailCall{},
@@ -108,8 +115,6 @@ func (downloader *Downloader) restoreHongguoCatalog(state *hongguoCatalogState) 
 		}
 	}
 	client := downloader.hongguoClient()
-	client.catalogMu.Lock()
-	defer client.catalogMu.Unlock()
 	client.mu.Lock()
 	defer client.mu.Unlock()
 	if len(client.state.Feeds) == 0 {

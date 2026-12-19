@@ -100,21 +100,28 @@ func guipianClean(text string) string {
 	return strings.Join(strings.Fields(text), " ")
 }
 
-func guipianUnescape(text string) string {
-	replacer := strings.NewReplacer(
+var (
+	guipianHTMLReplacer = strings.NewReplacer(
 		"&amp;", "&", "&lt;", "<", "&gt;", ">", "&quot;", "\"",
 		"&apos;", "'", "&#39;", "'", "&nbsp;", " ",
 	)
+	reGuipianHexEntity    = regexp.MustCompile(`&#x([0-9a-fA-F]+);`)
+	reGuipianDecEntity    = regexp.MustCompile(`&#(\d+);`)
+	reGuipianListPage     = regexp.MustCompile(`(?is)/list/([^/_"'\s<>]+)_(\d+)\.html`)
+	reGuipianBracketTitle = regexp.MustCompile(`《(.*?)》.*`)
+)
+
+func guipianUnescape(text string) string {
 	for i := 0; i < 3; i++ {
-		next := replacer.Replace(text)
-		next = regexp.MustCompile(`&#x([0-9a-fA-F]+);`).ReplaceAllStringFunc(next, func(m string) string {
+		next := guipianHTMLReplacer.Replace(text)
+		next = reGuipianHexEntity.ReplaceAllStringFunc(next, func(m string) string {
 			hex := m[3 : len(m)-1]
 			if code, err := strconv.ParseInt(hex, 16, 32); err == nil {
 				return string(rune(code))
 			}
 			return m
 		})
-		next = regexp.MustCompile(`&#(\d+);`).ReplaceAllStringFunc(next, func(m string) string {
+		next = reGuipianDecEntity.ReplaceAllStringFunc(next, func(m string) string {
 			if code, err := strconv.Atoi(m[2 : len(m)-1]); err == nil {
 				return string(rune(code))
 			}
@@ -199,10 +206,12 @@ func parseGuipianCards(body string) []Drama {
 }
 
 func guipianPageCount(body, category string, page, count int) int {
-	pattern := regexp.MustCompile(fmt.Sprintf(`(?is)/list/%s_(\d+)\.html`, regexp.QuoteMeta(category)))
 	maxPage := page
-	for _, match := range pattern.FindAllStringSubmatch(body, -1) {
-		if value, err := strconv.Atoi(match[1]); err == nil && value > maxPage && value < 100000 {
+	for _, match := range reGuipianListPage.FindAllStringSubmatch(body, -1) {
+		if !strings.EqualFold(match[1], category) {
+			continue
+		}
+		if value, err := strconv.Atoi(match[2]); err == nil && value > maxPage && value < 100000 {
 			maxPage = value
 		}
 	}
@@ -378,7 +387,7 @@ func (d *Downloader) fetchGuipianDetail(ctx context.Context, sourceID string) (D
 			if strings.Contains(raw, "提示信息") || strings.Contains(raw, "影片不存在") {
 				return Drama{}, nil, errors.New("鬼片网影片不存在")
 			}
-			name = strings.TrimSpace(regexp.MustCompile(`《(.*?)》.*`).ReplaceAllString(raw, "$1"))
+			name = strings.TrimSpace(reGuipianBracketTitle.ReplaceAllString(raw, "$1"))
 		}
 	}
 	if name == "" {

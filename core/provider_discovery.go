@@ -21,45 +21,114 @@ var apiFallbackHosts = []string{
 	"https://d37n0wjehmw08f.cloudfront.net",
 }
 
+var (
+	reLegacyScriptSrc = regexp.MustCompile(`(?i)<script\b[^>]*\bsrc=["']([^"']+)["']`)
+	reCloudfrontHost  = regexp.MustCompile(`https://[a-z0-9]+\.cloudfront\.net`)
+)
+
+type apiDiscoveryCall struct {
+	done chan struct{}
+	base string
+	err  error
+}
+
 func (d *Downloader) apiEndpoint(ctx context.Context) (string, error) {
-	d.apiMu.Lock()
-	defer d.apiMu.Unlock()
-	if d.apiBase != "" {
-		return d.apiBase, nil
-	}
 	configured := strings.TrimRight(firstNonEmpty(d.cfg.APIBase, defaultAPIBase), "/")
 	parsed, err := url.Parse(configured)
 	if err != nil || !isProviderHTTPMediaURL(configured) {
 		return "", errors.New("API 地址无效")
 	}
-	if !strings.HasSuffix(strings.ToLower(parsed.Hostname()), ".cloudfront.net") {
-		d.apiBase = configured
-		return configured, nil
+
+	for {
+		d.apiMu.Lock()
+		if d.apiBase != "" {
+			base := d.apiBase
+			d.apiMu.Unlock()
+			return base, nil
+		}
+		if !strings.HasSuffix(strings.ToLower(parsed.Hostname()), ".cloudfront.net") {
+			d.apiBase = configured
+			d.apiMu.Unlock()
+			return configured, nil
+		}
+		if pending := d.apiPending; pending != nil {
+			d.apiMu.Unlock()
+			select {
+			case <-ctx.Done():
+				return "", ctx.Err()
+			case <-pending.done:
+				if (errors.Is(pending.err, context.Canceled) || errors.Is(pending.err, context.DeadlineExceeded)) && ctx.Err() == nil {
+					continue
+				}
+				return pending.base, pending.err
+			}
+		}
+		pending := &apiDiscoveryCall{done: make(chan struct{})}
+		d.apiPending = pending
+		failures := make(map[string]time.Time, len(d.apiFailures))
+		for k, v := range d.apiFailures {
+			failures[k] = v
+		}
+		d.apiMu.Unlock()
+
+		var resolved string
+		var resolveErr error
+		panicked := true
+		func() {
+			defer func() {
+				if panicked {
+					d.apiMu.Lock()
+					if d.apiPending == pending {
+						d.apiPending = nil
+					}
+					pending.err = errors.New("API 地址探测异常")
+					close(pending.done)
+					d.apiMu.Unlock()
+				}
+			}()
+			resolved, resolveErr = d.probeAPIEndpointCandidates(ctx, configured, failures)
+			panicked = false
+		}()
+
+		d.apiMu.Lock()
+		if resolveErr == nil && resolved != "" {
+			d.apiBase = resolved
+		}
+		pending.base, pending.err = resolved, resolveErr
+		if d.apiPending == pending {
+			d.apiPending = nil
+		}
+		close(pending.done)
+		d.apiMu.Unlock()
+		return resolved, resolveErr
 	}
+}
+
+func (d *Downloader) probeAPIEndpointCandidates(ctx context.Context, configured string, failures map[string]time.Time) (string, error) {
 	candidates := append([]string{configured}, apiFallbackHosts...)
 	seen := map[string]bool{}
 	var lastErr error
 	for pass := 0; pass < 2; pass++ {
 		if pass == 1 {
-			candidates, err = d.discoverAPIHosts(ctx)
-			if err != nil {
-				lastErr = err
+			discovered, discErr := d.discoverAPIHosts(ctx)
+			if discErr != nil {
+				lastErr = discErr
 				break
 			}
+			candidates = discovered
 		}
 		for _, candidate := range candidates {
-			if seen[candidate] || time.Now().Before(d.apiFailures[candidate]) {
+			if seen[candidate] || time.Now().Before(failures[candidate]) {
 				continue
 			}
 			seen[candidate] = true
-			if err := ctx.Err(); err != nil {
-				return "", err
+			if cErr := ctx.Err(); cErr != nil {
+				return "", cErr
 			}
-			if err := d.probeAPIHost(ctx, candidate); err != nil {
-				lastErr = err
+			if pErr := d.probeAPIHost(ctx, candidate); pErr != nil {
+				lastErr = pErr
 				continue
 			}
-			d.apiBase = candidate
 			return candidate, nil
 		}
 	}
@@ -114,7 +183,7 @@ func (d *Downloader) fetchLegacyFrontendScript(ctx context.Context) (string, err
 	if err != nil {
 		return "", err
 	}
-	scripts := regexp.MustCompile(`(?i)<script\b[^>]*\bsrc=["']([^"']+)["']`).FindAllStringSubmatch(page, -1)
+	scripts := reLegacyScriptSrc.FindAllStringSubmatch(page, -1)
 	for _, script := range scripts {
 		if !strings.Contains(script[1], "/main-") || !strings.HasSuffix(script[1], ".js") {
 			continue
@@ -134,7 +203,7 @@ func (d *Downloader) fetchLegacyFrontendScript(ctx context.Context) (string, err
 }
 
 func parseAPIHosts(script string) []string {
-	matches := regexp.MustCompile(`https://[a-z0-9]+\.cloudfront\.net`).FindAllString(script, -1)
+	matches := reCloudfrontHost.FindAllString(script, -1)
 	seen := map[string]bool{}
 	var hosts []string
 	for _, host := range matches {

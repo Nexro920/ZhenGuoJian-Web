@@ -52,8 +52,12 @@ func (downloader *Downloader) fetchHongguoAppCatalogCategory(ctx context.Context
 		return key
 	}
 	client := downloader.hongguoClient()
-	client.catalogMu.Lock()
-	defer client.catalogMu.Unlock()
+	select {
+	case client.catalogGate <- struct{}{}:
+		defer func() { <-client.catalogGate }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 	more, _ := ctx.Value(libraryMoreKey{}).(bool)
 	update, _ := ctx.Value(libraryUpdateKey{}).(bool)
 	known, _ := ctx.Value(libraryKnownKey{}).(map[string]bool)

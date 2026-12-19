@@ -67,6 +67,7 @@ type Downloader struct {
 	apiMu                 sync.Mutex
 	apiBase               string
 	apiFailures           map[string]time.Time
+	apiPending            *apiDiscoveryCall
 	legacyOnce            sync.Once
 	legacy                *legacyAPIClient
 	previewMu             sync.Mutex

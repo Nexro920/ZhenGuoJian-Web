@@ -15,7 +15,9 @@ import (
 	"io/fs"
 	"math"
 	"mime"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
@@ -40,28 +42,32 @@ type cachedPlaybackPlan struct {
 }
 
 type webAppServer struct {
-	version          string
-	disableImages    bool
-	uiOverrideDir    string
-	tempDir          string
-	store            *webStore
-	diary            *webDiary
-	cenc             *cencStreamManager
-	heicCompat       *heicCompatManager
-	converter        *conversionWorker
-	streamClient     *http.Client
-	planMu           sync.Mutex
-	plans            map[string]cachedPlaybackPlan
-	encryptedHLS     map[string]time.Time
-	coverMu          sync.Mutex
-	knownCovers      map[string]string
-	transcodeMu      sync.Mutex
-	transcodeActive  map[string]transcodeSessionEntry
-	transcodeSlots   chan struct{}
-	transcodeExec    func(ctx context.Context, ffmpeg string, args []string, stdout io.Writer, stderr io.Writer) error
-	sourceProbeFunc  func(ctx context.Context, sourceID string) sourceCheckResult
-	streamOriginFunc func() string
-	rpcSeq           atomic.Int64
+	version           string
+	disableImages     bool
+	uiOverrideDir     string
+	tempDir           string
+	store             *webStore
+	diary             *webDiary
+	cenc              *cencStreamManager
+	heicCompat        *heicCompatManager
+	converter         *conversionWorker
+	streamClient      *http.Client
+	planMu            sync.Mutex
+	plans             map[string]cachedPlaybackPlan
+	encryptedHLS      map[string]time.Time
+	coverMu           sync.Mutex
+	knownCovers       map[string]string
+	transcodeMu       sync.Mutex
+	transcodeActive   map[string]transcodeSessionEntry
+	transcodeSlots    chan struct{}
+	transcodeExec     func(ctx context.Context, ffmpeg string, args []string, stdout io.Writer, stderr io.Writer) error
+	mergeSlots        chan struct{}
+	mergeExec         func(ctx context.Context, tempDir string, items []mergeInputEpisode) (string, string, error)
+	completedFileFunc func(jobID string) (string, string, string, int, error)
+	coverIPLookup     func(ctx context.Context, host string) ([]net.IP, error)
+	sourceProbeFunc   func(ctx context.Context, sourceID string) sourceCheckResult
+	streamOriginFunc  func() string
+	rpcSeq            atomic.Int64
 }
 
 type transcodeSessionEntry struct {
@@ -104,6 +110,7 @@ func newWebAppServer(version string, disableImages bool, uiOverrideDir, tempDir 
 		knownCovers:     map[string]string{},
 		transcodeActive: map[string]transcodeSessionEntry{},
 		transcodeSlots:  make(chan struct{}, 2),
+		mergeSlots:      make(chan struct{}, 2),
 	}
 	srv.sourceProbeFunc = srv.defaultSourceProbe
 	srv.rpcSeq.Store(time.Now().UnixMicro())
@@ -550,13 +557,17 @@ func (srv *webAppServer) handleRPC(writer http.ResponseWriter, request *http.Req
 	case "catalog", "recommendations", "cached", "cachedRecommendations":
 		if dataMap != nil {
 			if items, ok := dataMap["items"].([]any); ok {
+				var observeBatch []map[string]any
 				for _, item := range items {
 					if dm, ok := item.(map[string]any); ok {
 						srv.rememberDramaCover(dm)
 						if action == "catalog" || action == "recommendations" {
-							srv.store.observeDramaMetadata(dm, "")
+							observeBatch = append(observeBatch, dm)
 						}
 					}
+				}
+				if len(observeBatch) > 0 {
+					srv.store.observeDramaMetadataBatch(observeBatch, "")
 				}
 			}
 		}
@@ -677,6 +688,91 @@ func serveImageFile(writer http.ResponseWriter, request *http.Request, filePath,
 	http.ServeContent(writer, request, filepath.Base(filePath), info.ModTime(), f)
 }
 
+var blockedCoverPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("100.64.0.0/10"),   // Carrier-Grade NAT (RFC 6598)
+	netip.MustParsePrefix("192.0.0.0/24"),    // IETF Protocol Assignments
+	netip.MustParsePrefix("192.0.2.0/24"),    // TEST-NET-1
+	netip.MustParsePrefix("198.18.0.0/15"),   // Benchmarking
+	netip.MustParsePrefix("198.51.100.0/24"), // TEST-NET-2
+	netip.MustParsePrefix("203.0.113.0/24"),  // TEST-NET-3
+	netip.MustParsePrefix("240.0.0.0/4"),     // Reserved
+	netip.MustParsePrefix("255.255.255.255/32"),
+	netip.MustParsePrefix("64:ff9b::/96"),  // NAT64
+	netip.MustParsePrefix("2001:db8::/32"), // Documentation
+}
+
+func isBlockedCoverIP(ip net.IP) bool {
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return true
+	}
+	addr = addr.Unmap()
+	if !addr.IsValid() || addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() || addr.IsInterfaceLocalMulticast() {
+		return true
+	}
+	for _, prefix := range blockedCoverPrefixes {
+		if prefix.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+func (srv *webAppServer) validateCoverURL(ctx context.Context, rawURL string) error {
+	rawURL = strings.TrimSpace(rawURL)
+	if rawURL == "" {
+		return nil
+	}
+	parsed, err := url.Parse(rawURL)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.User != nil {
+		return errors.New("海报地址无效")
+	}
+	host := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(parsed.Hostname())), ".")
+	if host == "" {
+		return errors.New("海报地址无效")
+	}
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") ||
+		strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") ||
+		strings.HasSuffix(host, ".home.arpa") {
+		return errors.New("不允许访问内网或本机海报地址")
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if isBlockedCoverIP(ip) {
+			return errors.New("不允许访问内网或保留网段海报地址")
+		}
+		return nil
+	}
+	if !strings.Contains(host, ".") {
+		return errors.New("不允许访问非公网域名海报地址")
+	}
+
+	lookup := srv.coverIPLookup
+	if lookup == nil {
+		lookup = func(lctx context.Context, h string) ([]net.IP, error) {
+			addrs, lErr := net.DefaultResolver.LookupIPAddr(lctx, h)
+			if lErr != nil {
+				return nil, lErr
+			}
+			ips := make([]net.IP, 0, len(addrs))
+			for _, a := range addrs {
+				ips = append(ips, a.IP)
+			}
+			return ips, nil
+		}
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
+	if ips, lErr := lookup(lookupCtx, host); lErr == nil {
+		for _, ip := range ips {
+			if isBlockedCoverIP(ip) {
+				return errors.New("不允许访问内网或保留网段海报地址")
+			}
+		}
+	}
+	return nil
+}
+
 func (srv *webAppServer) handleCover(writer http.ResponseWriter, request *http.Request) {
 	if request.Method != http.MethodGet && request.Method != http.MethodHead {
 		writer.WriteHeader(http.StatusMethodNotAllowed)
@@ -708,6 +804,12 @@ func (srv *webAppServer) handleCover(writer http.ResponseWriter, request *http.R
 	}
 	if coverURL == "" {
 		coverURL = srv.lookupDramaCover(id)
+	}
+	if coverURL != "" {
+		if err := srv.validateCoverURL(request.Context(), coverURL); err != nil {
+			writeAPIError(writer, http.StatusForbidden, err)
+			return
+		}
 	}
 
 	rawDrama, _ := json.Marshal(map[string]any{
@@ -840,6 +942,13 @@ func (srv *webAppServer) handleStream(writer http.ResponseWriter, request *http.
 		writer.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
+	if srv.store != nil {
+		token := srv.browserToken(writer, request)
+		if err := srv.store.authorizeAction(token, "", false, false); err != nil {
+			http.Error(writer, err.Error(), http.StatusForbidden)
+			return
+		}
+	}
 	origin := ""
 	if srv.streamOriginFunc != nil {
 		origin = srv.streamOriginFunc()
@@ -941,12 +1050,24 @@ func (srv *webAppServer) handleStream(writer http.ResponseWriter, request *http.
 }
 
 func buildH264TranscodeArgs(inputSource string, decryptionKey []byte, startRaw string, isHLS bool) []string {
+	return buildH264TranscodeArgsWithCaps(inputSource, decryptionKey, startRaw, isHLS, true)
+}
+
+func buildH264TranscodeArgsForFFmpeg(ffmpegPath, inputSource string, decryptionKey []byte, startRaw string, isHLS bool) []string {
+	allowExtensionPicky := isHLS && ffmpegSupportsExtensionPicky(ffmpegPath)
+	return buildH264TranscodeArgsWithCaps(inputSource, decryptionKey, startRaw, isHLS, allowExtensionPicky)
+}
+
+func buildH264TranscodeArgsWithCaps(inputSource string, decryptionKey []byte, startRaw string, isHLS bool, extensionPicky bool) []string {
 	args := []string{"-v", "error"}
 	if len(decryptionKey) == 16 {
 		args = append(args, "-decryption_key", hex.EncodeToString(decryptionKey))
 	}
 	if isHLS {
-		args = append(args, "-allowed_extensions", "ALL", "-extension_picky", "0")
+		args = append(args, "-allowed_extensions", "ALL")
+		if extensionPicky {
+			args = append(args, "-extension_picky", "0")
+		}
 	}
 	if startSec, sErr := strconv.ParseFloat(startRaw, 64); sErr == nil && !math.IsNaN(startSec) && !math.IsInf(startSec, 0) && startSec > 0.5 && startSec < 86400 {
 		args = append(args, "-ss", fmt.Sprintf("%.2f", startSec))
@@ -1080,7 +1201,7 @@ func (srv *webAppServer) serveH264Transcode(writer http.ResponseWriter, request 
 	writer.Header().Set("Content-Type", "video/mp4")
 	writer.Header().Set("Cache-Control", "no-store")
 	tw := &trackingResponseWriter{ResponseWriter: writer}
-	args := buildH264TranscodeArgs(inputSource, decryptionKey, startRaw, isHLS)
+	args := buildH264TranscodeArgsForFFmpeg(ffmpeg, inputSource, decryptionKey, startRaw, isHLS)
 	errBuf := &limitedBuffer{max: 8 << 10}
 	runner := srv.transcodeExec
 	if runner == nil {
@@ -1361,12 +1482,16 @@ func (srv *webAppServer) handleDownloadMerge(writer http.ResponseWriter, request
 
 	seen := map[string]bool{}
 	var episodes []mergeInputEpisode
+	lookupCompleted := srv.completedFileFunc
+	if lookupCompleted == nil {
+		lookupCompleted = core.CompletedDownloadFile
+	}
 	for _, id := range body.JobIDs {
 		if seen[id] {
 			continue
 		}
 		seen[id] = true
-		filePath, source, title, epNum, err := core.CompletedDownloadFile(id)
+		filePath, source, title, epNum, err := lookupCompleted(id)
 		if err != nil {
 			writeAPIError(writer, http.StatusBadRequest, err)
 			return
@@ -1383,7 +1508,21 @@ func (srv *webAppServer) handleDownloadMerge(writer http.ResponseWriter, request
 		})
 	}
 
-	mergedPath, fileName, err := mergeEpisodesToTempMP4(request.Context(), filepath.Join(srv.tempDir, "merge"), episodes)
+	if srv.mergeSlots != nil {
+		select {
+		case srv.mergeSlots <- struct{}{}:
+			defer func() { <-srv.mergeSlots }()
+		case <-request.Context().Done():
+			writeAPIError(writer, http.StatusServiceUnavailable, errors.New("合并请求已取消"))
+			return
+		}
+	}
+
+	mergeFn := srv.mergeExec
+	if mergeFn == nil {
+		mergeFn = mergeEpisodesToTempMP4
+	}
+	mergedPath, fileName, err := mergeFn(request.Context(), filepath.Join(srv.tempDir, "merge"), episodes)
 	if err != nil {
 		writeAPIError(writer, http.StatusBadRequest, err)
 		return

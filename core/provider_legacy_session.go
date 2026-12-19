@@ -109,6 +109,13 @@ func (d *Downloader) legacySessionScope() string {
 	return strings.TrimRight(firstNonEmpty(d.cfg.APIBase, defaultAPIBase), "/")
 }
 
+var (
+	reLegacyDeviceID     = regexp.MustCompile(`^[A-Fa-f0-9]{16}[0-9]{13}$`)
+	reLegacyInterfaceKey = regexp.MustCompile(`["']interfaceKey["']\s*[:,]\s*["']([^"'\\\r\n]+)["']`)
+	reLegacyParameterKey = regexp.MustCompile(`["']parameterKey["']\s*[:,]\s*["']([^"'\\\r\n]+)["']`)
+	reLegacyParameterIV  = regexp.MustCompile(`["']parameterIv["']\s*[:,]\s*["']([^"'\\\r\n]+)["']`)
+)
+
 func (d *Downloader) loadLegacySession() legacySessionState {
 	empty := legacySessionState{Version: 1, Scope: d.legacySessionScope()}
 	file, err := os.Open(filepath.Join(d.cfg.dataDir, "huangguo-session.json"))
@@ -118,7 +125,7 @@ func (d *Downloader) loadLegacySession() legacySessionState {
 	defer file.Close()
 	var state legacySessionState
 	if json.NewDecoder(io.LimitReader(file, 16*1024)).Decode(&state) != nil || state.Version != 1 || state.Scope != empty.Scope ||
-		!regexp.MustCompile(`^[A-Fa-f0-9]{16}[0-9]{13}$`).MatchString(state.DeviceID) || !validLegacyToken(state.Token) {
+		!reLegacyDeviceID.MatchString(state.DeviceID) || !validLegacyToken(state.Token) {
 		return empty
 	}
 	return state
@@ -209,15 +216,18 @@ func validLegacyProtocol(protocol legacyProtocol) bool {
 }
 
 func parseLegacyProtocol(script string) (legacyProtocol, error) {
-	value := func(name string) string {
-		pattern := `["']` + regexp.QuoteMeta(name) + `["']\s*[:,]\s*["']([^"'\\\r\n]+)["']`
-		match := regexp.MustCompile(pattern).FindStringSubmatch(script)
+	value := func(re *regexp.Regexp) string {
+		match := re.FindStringSubmatch(script)
 		if len(match) == 2 {
 			return match[1]
 		}
 		return ""
 	}
-	protocol := legacyProtocol{InterfaceKey: value("interfaceKey"), ParamKey: value("parameterKey"), ParamIV: value("parameterIv")}
+	protocol := legacyProtocol{
+		InterfaceKey: value(reLegacyInterfaceKey),
+		ParamKey:     value(reLegacyParameterKey),
+		ParamIV:      value(reLegacyParameterIV),
+	}
 	if !validLegacyProtocol(protocol) {
 		return legacyProtocol{}, errors.New("黄果官网协议已变化，无法识别当前接口参数")
 	}

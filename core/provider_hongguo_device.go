@@ -41,33 +41,86 @@ func (downloader *Downloader) ensureHongguoDevice(ctx context.Context, helper bo
 		current, _, registered := client.device(helper)
 		return rejected == "" && registered || rejected != "" && rejected != current
 	}
-	if settled() {
-		return nil
+	slot := 0
+	if helper {
+		slot = 1
 	}
-	client.deviceMu.Lock()
-	defer client.deviceMu.Unlock()
-	if settled() {
-		return nil
-	}
-	if time.Now().Before(client.registerPausedUntil) {
-		return fmt.Errorf("红果设备注册暂不可用：%v", client.registerPauseErr)
-	}
-	deviceID, installID, err := downloader.registerHongguoDevice(ctx)
-	if err != nil {
-		var rejection hongguoRegisterRejection
-		if errors.As(err, &rejection) {
-			client.registerPausedUntil, client.registerPauseErr = time.Now().Add(hongguoDeviceRegisterPause), err
+
+	for {
+		if settled() {
+			return nil
 		}
+		client.deviceMu.Lock()
+		if settled() {
+			client.deviceMu.Unlock()
+			return nil
+		}
+		if pending := client.devicePending[slot]; pending != nil {
+			client.deviceMu.Unlock()
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-pending.done:
+				if settled() {
+					return nil
+				}
+				if (errors.Is(pending.err, context.Canceled) || errors.Is(pending.err, context.DeadlineExceeded)) && ctx.Err() == nil {
+					continue
+				}
+				return pending.err
+			}
+		}
+		if time.Now().Before(client.registerPausedUntil) {
+			pauseErr := client.registerPauseErr
+			client.deviceMu.Unlock()
+			return fmt.Errorf("红果设备注册暂不可用：%v", pauseErr)
+		}
+		pending := &hongguoDeviceCall{done: make(chan struct{})}
+		client.devicePending[slot] = pending
+		client.deviceMu.Unlock()
+
+		var deviceID, installID string
+		var err error
+		panicked := true
+		func() {
+			defer func() {
+				if panicked {
+					client.deviceMu.Lock()
+					if client.devicePending[slot] == pending {
+						client.devicePending[slot] = nil
+					}
+					pending.err = errors.New("红果设备注册异常")
+					close(pending.done)
+					client.deviceMu.Unlock()
+				}
+			}()
+			deviceID, installID, err = downloader.registerHongguoDevice(ctx)
+			panicked = false
+		}()
+
+		client.deviceMu.Lock()
+		if err != nil {
+			var rejection hongguoRegisterRejection
+			if errors.As(err, &rejection) {
+				client.registerPausedUntil, client.registerPauseErr = time.Now().Add(hongguoDeviceRegisterPause), err
+			}
+		} else {
+			client.mu.Lock()
+			if helper {
+				client.state.HelperDeviceID, client.state.HelperInstallID, client.state.HelperRegistered = deviceID, installID, true
+			} else {
+				client.state.DeviceID, client.state.InstallID, client.state.Registered = deviceID, installID, true
+			}
+			client.mu.Unlock()
+		}
+		pending.err = err
+		if client.devicePending[slot] == pending {
+			client.devicePending[slot] = nil
+		}
+		close(pending.done)
+		client.deviceMu.Unlock()
 		return err
 	}
-	client.mu.Lock()
-	if helper {
-		client.state.HelperDeviceID, client.state.HelperInstallID, client.state.HelperRegistered = deviceID, installID, true
-	} else {
-		client.state.DeviceID, client.state.InstallID, client.state.Registered = deviceID, installID, true
-	}
-	client.mu.Unlock()
-	return nil
 }
 
 func (downloader *Downloader) registerHongguoDevice(ctx context.Context) (string, string, error) {

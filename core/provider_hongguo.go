@@ -175,8 +175,10 @@ func (d *Downloader) fetchHongguoWebChapters(ctx context.Context, sourceID strin
 	return title, chapters, nil
 }
 
+var reHongguoRouterData = regexp.MustCompile(`(?s)(?:window\.)?_ROUTER_DATA\s*=\s*`)
+
 func parseRouterData(raw string) map[string]any {
-	idx := regexp.MustCompile(`(?s)(?:window\.)?_ROUTER_DATA\s*=\s*`).FindStringIndex(raw)
+	idx := reHongguoRouterData.FindStringIndex(raw)
 	if idx == nil {
 		return nil
 	}

@@ -140,6 +140,52 @@ func findFFmpegBinary() string {
 	return ""
 }
 
+type ffmpegCapabilities struct {
+	extensionPicky bool
+}
+
+var (
+	ffmpegCapMu      sync.Mutex
+	ffmpegCapCache   = map[string]ffmpegCapabilities{}
+	ffmpegCapProbeFn = probeFFmpegCapabilities
+)
+
+func probeFFmpegCapabilities(ffmpegPath string) ffmpegCapabilities {
+	if strings.TrimSpace(ffmpegPath) == "" {
+		return ffmpegCapabilities{}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, ffmpegPath, "-hide_banner", "-h", "demuxer=hls")
+	cmd.WaitDelay = time.Second
+	out, _ := cmd.CombinedOutput()
+	return ffmpegCapabilities{
+		extensionPicky: strings.Contains(string(out), "extension_picky"),
+	}
+}
+
+func ffmpegSupportsExtensionPicky(ffmpegPath string) bool {
+	key := strings.TrimSpace(ffmpegPath)
+	if key == "" {
+		return false
+	}
+	ffmpegCapMu.Lock()
+	caps, ok := ffmpegCapCache[key]
+	probe := ffmpegCapProbeFn
+	ffmpegCapMu.Unlock()
+	if ok {
+		return caps.extensionPicky
+	}
+	if probe == nil {
+		probe = probeFFmpegCapabilities
+	}
+	caps = probe(key)
+	ffmpegCapMu.Lock()
+	ffmpegCapCache[key] = caps
+	ffmpegCapMu.Unlock()
+	return caps.extensionPicky
+}
+
 func runFFmpegConversion(ctx context.Context, ffmpegPath, inputPath, keyHex, outputPath string) error {
 	var args []string
 	args = append(args, "-v", "error", "-y")
@@ -147,7 +193,10 @@ func runFFmpegConversion(ctx context.Context, ffmpegPath, inputPath, keyHex, out
 		args = append(args, "-decryption_key", keyHex)
 	}
 	if strings.EqualFold(filepath.Ext(inputPath), ".m3u8") {
-		args = append(args, "-allowed_extensions", "ALL", "-extension_picky", "0")
+		args = append(args, "-allowed_extensions", "ALL")
+		if ffmpegSupportsExtensionPicky(ffmpegPath) {
+			args = append(args, "-extension_picky", "0")
+		}
 	}
 	args = append(args, "-i", inputPath, "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", "-movflags", "+faststart", outputPath)
 	cmdCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)

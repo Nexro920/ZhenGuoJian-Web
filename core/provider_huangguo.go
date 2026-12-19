@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -784,13 +785,41 @@ func cleanID(s string) string {
 	return s
 }
 
+var (
+	reOGTitleMeta  = regexp.MustCompile(`(?is)<meta\b[^>]*property=["']og:title["'][^>]*content=["']([^"']+)["'][^>]*>`)
+	reHGTag        = regexp.MustCompile(`(?is)<[^>]+class=["'][^"']*hg-tag[^"']*["'][^>]*>(.*?)</[^>]+>`)
+	reScriptBlock  = regexp.MustCompile(`(?is)<script\b.*?</script>`)
+	reStyleBlock   = regexp.MustCompile(`(?is)<style\b.*?</style>`)
+	reHTMLTag      = regexp.MustCompile(`(?is)<[^>]+>`)
+	attrRegexCache sync.Map
+	clsRegexCache  sync.Map
+)
+
+func cachedAttrRegex(name string) *regexp.Regexp {
+	if v, ok := attrRegexCache.Load(name); ok {
+		return v.(*regexp.Regexp)
+	}
+	compiled := regexp.MustCompile(`(?is)\b` + regexp.QuoteMeta(name) + `\s*=\s*["']([^"']+)["']`)
+	actual, _ := attrRegexCache.LoadOrStore(name, compiled)
+	return actual.(*regexp.Regexp)
+}
+
+func cachedClassRegex(className string) *regexp.Regexp {
+	if v, ok := clsRegexCache.Load(className); ok {
+		return v.(*regexp.Regexp)
+	}
+	compiled := regexp.MustCompile(`(?is)<[^>]+class=["'][^"']*` + regexp.QuoteMeta(className) + `[^"']*["'][^>]*>(.*?)</[^>]+>`)
+	actual, _ := clsRegexCache.LoadOrStore(className, compiled)
+	return actual.(*regexp.Regexp)
+}
+
 func extractPageTitle(rawHTML string) string {
 	if m := reH1Tag.FindStringSubmatch(rawHTML); len(m) > 1 {
 		if t := cleanText(m[1]); t != "" {
 			return t
 		}
 	}
-	if m := regexp.MustCompile(`(?is)<meta\b[^>]*property=["']og:title["'][^>]*content=["']([^"']+)["'][^>]*>`).FindStringSubmatch(rawHTML); len(m) > 1 {
+	if m := reOGTitleMeta.FindStringSubmatch(rawHTML); len(m) > 1 {
 		if t := strings.TrimSpace(html.UnescapeString(m[1])); t != "" {
 			return t
 		}
@@ -810,7 +839,7 @@ func extractDescription(rawHTML string) string {
 
 func extractAttr(block string, names ...string) string {
 	for _, name := range names {
-		re := regexp.MustCompile(`(?is)\b` + regexp.QuoteMeta(name) + `\s*=\s*["']([^"']+)["']`)
+		re := cachedAttrRegex(name)
 		if m := re.FindStringSubmatch(block); len(m) > 1 {
 			return strings.TrimSpace(html.UnescapeString(m[1]))
 		}
@@ -822,7 +851,7 @@ func extractByClassText(raw, className string) string {
 	if className == "" {
 		return ""
 	}
-	re := regexp.MustCompile(`(?is)<[^>]+class=["'][^"']*` + regexp.QuoteMeta(className) + `[^"']*["'][^>]*>(.*?)</[^>]+>`)
+	re := cachedClassRegex(className)
 	if m := re.FindStringSubmatch(raw); len(m) > 1 {
 		return cleanText(m[1])
 	}
@@ -837,10 +866,9 @@ func firstMatchText(re *regexp.Regexp, raw string) string {
 }
 
 func extractTags(raw string) []string {
-	re := regexp.MustCompile(`(?is)<[^>]+class=["'][^"']*hg-tag[^"']*["'][^>]*>(.*?)</[^>]+>`)
 	seen := map[string]bool{}
 	var out []string
-	for _, m := range re.FindAllStringSubmatch(raw, -1) {
+	for _, m := range reHGTag.FindAllStringSubmatch(raw, -1) {
 		if len(m) < 2 {
 			continue
 		}
@@ -893,9 +921,9 @@ func normalizeViews(s string) string {
 }
 
 func cleanText(s string) string {
-	s = regexp.MustCompile(`(?is)<script\b.*?</script>`).ReplaceAllString(s, " ")
-	s = regexp.MustCompile(`(?is)<style\b.*?</style>`).ReplaceAllString(s, " ")
-	s = regexp.MustCompile(`(?is)<[^>]+>`).ReplaceAllString(s, " ")
+	s = reScriptBlock.ReplaceAllString(s, " ")
+	s = reStyleBlock.ReplaceAllString(s, " ")
+	s = reHTMLTag.ReplaceAllString(s, " ")
 	s = html.UnescapeString(s)
 	s = spaceChars.ReplaceAllString(s, " ")
 	return strings.TrimSpace(s)
