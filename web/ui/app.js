@@ -234,10 +234,13 @@
     _resetSensitiveViewState() {
       this._stopDownloadsPolling();
       this.downloadJobs = [];
+      this._lastDownloadsSig = "";
       this.resourceSettings = null;
       this.storageInfo = null;
       this.logLines = [];
       this.sourceCheckResults = {};
+      this.sourceCheckBusy = false;
+      this.exploreLibrary.clear();
       this.searchEpoch++;
       this.suggestEpoch++;
       clearTimeout(this.suggestTimer);
@@ -280,6 +283,7 @@
       if (profileChanged) {
         if (Player.active) Player.close();
         if (this.detailOpen) this.closeDetail();
+        this._closeModal();
         this._resetSensitiveViewState();
       }
       if (!this.state.canDownload && this.view === "downloads") {
@@ -753,7 +757,9 @@
       const q = raw === "[object Object]" ? "" : raw;
       const p = Number(page) > 0 ? Number(page) : 1;
       if (p > 1 && this.searchLoading) return;
-      this.searchQuery = q;
+      if (p === 1) {
+        this.searchQuery = q;
+      }
       this.submittedSearchQuery = q;
       clearTimeout(this.suggestTimer);
       this.suggestEpoch++;
@@ -1372,7 +1378,12 @@
         } else {
           this._stopDownloadsPolling();
         }
-        if (this.view === "downloads" && jobsChanged) this.render();
+        if (jobsChanged) {
+          this._syncDownloadBadges();
+          if (this.view === "downloads") {
+            this._updateDownloadsDOM();
+          }
+        }
         if (this.detailOpen && this.detailDrama) {
           const nextDetailDlSig = [...this._downloadedEpisodeSet(this.detailDrama.id)].sort((a, b) => a - b).join(",");
           if (nextDetailDlSig !== prevDetailDlSig) {
@@ -1400,6 +1411,111 @@
       if (this.downloadPollTimer) {
         clearInterval(this.downloadPollTimer);
         this.downloadPollTimer = null;
+      }
+    }
+
+    _downloadStateLabel(st) {
+      switch (st) {
+        case "queued":
+          return "等待下载";
+        case "downloading":
+          return "正在下载";
+        case "converting":
+          return "解密转码中";
+        case "paused":
+          return "已暂停";
+        case "failed":
+          return "下载失败";
+        case "removing":
+          return "正在移除";
+        default:
+          return st;
+      }
+    }
+
+    _downloadMetaHtml(j) {
+      const pct = Math.round(Math.max(0, Math.min(1, Number(j.progress) || 0)) * 100);
+      return `${this._downloadStateLabel(j.state)} · ${pct}% ${
+        j.bytes > 0 ? `(${formatBytes(j.bytes)}${j.total > 0 ? " / " + formatBytes(j.total) : ""})` : ""
+      }${j.error ? ` · <span style="color:var(--danger);">${esc(j.error)}</span>` : ""}`;
+    }
+
+    _syncDownloadBadges() {
+      const activeJobsCount = this.downloadJobs.filter((j) =>
+        ["queued", "downloading", "converting"].includes(j.state)
+      ).length;
+      document.querySelectorAll('[data-nav="downloads"]').forEach((btn) => {
+        const isBottom = btn.classList.contains("bottom-nav-item");
+        const cls = isBottom ? "bottom-nav-dot" : "nav-badge";
+        let badge = btn.querySelector(`.${cls}`);
+        if (activeJobsCount > 0) {
+          if (!badge) {
+            badge = document.createElement("span");
+            badge.className = cls;
+            btn.appendChild(badge);
+          }
+          badge.textContent = String(activeJobsCount);
+        } else if (badge) {
+          badge.remove();
+        }
+      });
+    }
+
+    _updateDownloadsDOM() {
+      if (this.view !== "downloads") return;
+      const container = document.getElementById("page-scroll");
+      if (!container) {
+        this.render();
+        return;
+      }
+      if (this.downloadTab === "active") {
+        const activeJobs = this.downloadJobs.filter((j) => j.state !== "completed");
+        const existing = [...container.querySelectorAll(".dl-item[data-dl-job-id]")];
+        const sameStructure =
+          activeJobs.length > 0 &&
+          existing.length === activeJobs.length &&
+          activeJobs.every(
+            (j, i) =>
+              existing[i].getAttribute("data-dl-job-id") === String(j.id) &&
+              existing[i].getAttribute("data-dl-job-state") === String(j.state)
+          );
+        if (sameStructure) {
+          activeJobs.forEach((j, i) => {
+            const row = existing[i];
+            const pct = Math.round(Math.max(0, Math.min(1, Number(j.progress) || 0)) * 100);
+            const metaEl = row.querySelector(".dl-item-meta");
+            if (metaEl) metaEl.innerHTML = this._downloadMetaHtml(j);
+            const fillEl = row.querySelector(".dl-progress-fill");
+            if (fillEl) fillEl.style.width = `${pct}%`;
+          });
+          return;
+        }
+      }
+      const savedScrollTop = container.scrollTop;
+      const activeEl = document.activeElement;
+      let focusSelector = "";
+      if (activeEl && container.contains(activeEl)) {
+        const ctl = activeEl.getAttribute("data-job-ctl");
+        const jid = activeEl.getAttribute("data-job-id");
+        const tab = activeEl.getAttribute("data-dl-tab");
+        const batch = activeEl.getAttribute("data-dl-batch");
+        if (ctl && jid) {
+          focusSelector = `[data-job-ctl="${CSS.escape(ctl)}"][data-job-id="${CSS.escape(jid)}"]`;
+        } else if (tab) {
+          focusSelector = `[data-dl-tab="${CSS.escape(tab)}"]`;
+        } else if (batch) {
+          focusSelector = `[data-dl-batch="${CSS.escape(batch)}"]`;
+        }
+      }
+      container.innerHTML = this._renderDownloadsView();
+      container.scrollTop = savedScrollTop;
+      this._bindViewEvents(container);
+      CoverHydrator.scan(container);
+      if (focusSelector) {
+        const nextFocus = container.querySelector(focusSelector);
+        if (nextFocus && typeof nextFocus.focus === "function") {
+          nextFocus.focus({ preventScroll: true });
+        }
       }
     }
 
@@ -1910,8 +2026,8 @@
           if (this.view === "explore") {
             this._loadExploreCategories(true);
             this._reloadExplore(true);
-          } else if (this.view === "search" && this.searchQuery) {
-            this.runSearch(this.searchQuery, 1);
+          } else if (this.view === "search" && (this.submittedSearchQuery || this.searchQuery)) {
+            this.runSearch(this.submittedSearchQuery || this.searchQuery, 1);
           } else if (this.view === "downloads") {
             this._refreshDownloadsOnce();
           } else {
@@ -2146,9 +2262,9 @@
         ${this.searchWarning ? `<div class="warning-banner"><span>${esc(this.searchWarning)}</span></div>` : ""}
         ${
           this.searchLoading && this.searchItems.length === 0
-            ? `<div class="empty-state"><div class="boot-spinner"></div><div>正在搜索 "${esc(this.searchQuery)}"...</div></div>`
+            ? `<div class="empty-state"><div class="boot-spinner"></div><div>正在搜索 "${esc(this.submittedSearchQuery || this.searchQuery)}"...</div></div>`
             : this.searchSubmitted && this.searchItems.length === 0
-            ? `<div class="empty-state"><div>未找到与 "${esc(this.searchQuery)}" 相关的剧集</div></div>`
+            ? `<div class="empty-state"><div>未找到与 "${esc(this.submittedSearchQuery || this.searchQuery)}" 相关的剧集</div></div>`
             : this.searchItems.length > 0
             ? `
               <div class="drama-grid">
@@ -2336,25 +2452,6 @@
         g.jobs.sort((a, b) => (Number(a.index) || 0) - (Number(b.index) || 0));
       }
 
-      const stateLabel = (st) => {
-        switch (st) {
-          case "queued":
-            return "等待下载";
-          case "downloading":
-            return "正在下载";
-          case "converting":
-            return "解密转码中";
-          case "paused":
-            return "已暂停";
-          case "failed":
-            return "下载失败";
-          case "removing":
-            return "正在移除";
-          default:
-            return st;
-        }
-      };
-
       return `
         <div class="section-header">
           <div class="chip-row" style="margin:0;padding:0;">
@@ -2381,13 +2478,12 @@
                     const dCov = coverURL(d, false);
                     const pct = Math.round(Math.max(0, Math.min(1, Number(j.progress) || 0)) * 100);
                     return `
-                      <div class="dl-item">
+                      <div class="dl-item" data-dl-job-id="${esc(j.id)}" data-dl-job-state="${esc(j.state)}">
                         <img src="${esc(resolvedCoverURL(d))}" data-cover-url="${esc(dCov)}" data-drama-id="${esc(d.id)}" alt="" style="width:52px;height:68px;border-radius:8px;object-fit:cover;flex-shrink:0;" />
                         <div style="flex:1;min-width:0;">
                           <div style="font-weight:700;">${esc(d.title)} · 第 ${j.index} 集</div>
-                          <div style="font-size:12px;color:var(--text-muted);">
-                            ${stateLabel(j.state)} · ${pct}% ${j.bytes > 0 ? `(${formatBytes(j.bytes)}${j.total > 0 ? " / " + formatBytes(j.total) : ""})` : ""}
-                            ${j.error ? ` · <span style="color:var(--danger);">${esc(j.error)}</span>` : ""}
+                          <div class="dl-item-meta" style="font-size:12px;color:var(--text-muted);">
+                            ${this._downloadMetaHtml(j)}
                           </div>
                           <div class="dl-progress-bar"><div class="dl-progress-fill" style="width:${pct}%;"></div></div>
                         </div>

@@ -239,6 +239,9 @@ html[data-layout="television"] [data-focusable]:focus {
 .sidebar {
   width: 220px;
   flex-shrink: 0;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
   background: var(--bg-elevated);
   border-right: 1px solid var(--border);
   display: flex;
@@ -246,6 +249,26 @@ html[data-layout="television"] [data-focusable]:focus {
   padding: 16px 12px;
   gap: 6px;
   transition: width 0.2s ease;
+}
+
+@media (max-height: 520px) {
+  .sidebar {
+    padding: 8px 10px;
+    gap: 2px;
+  }
+  .brand-bar {
+    padding: 2px 6px 6px;
+  }
+  .sidebar .nav-item {
+    padding: 6px 10px;
+  }
+  .sidebar-footer {
+    padding-top: 6px;
+    gap: 4px;
+  }
+  .user-pill {
+    padding: 5px 8px;
+  }
 }
 
 .sidebar.collapsed {

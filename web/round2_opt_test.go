@@ -228,6 +228,8 @@ func TestValidateCoverURLAndHandleCoverSSRFProtection(t *testing.T) {
 			return []net.IP{net.ParseIP("169.254.169.254")}, nil
 		case "cdn.example.com":
 			return []net.IP{net.ParseIP("93.184.216.34")}, nil
+		case "fakeip-cdn.example.com":
+			return []net.IP{net.ParseIP("198.18.0.47")}, nil
 		default:
 			return nil, errors.New("offline resolver")
 		}
@@ -242,6 +244,7 @@ func TestValidateCoverURLAndHandleCoverSSRFProtection(t *testing.T) {
 		"http://192.168.1.1/secret.jpg",
 		"http://169.254.169.254/latest/meta-data/",
 		"http://100.64.0.1/cgnat.jpg",
+		"http://198.18.0.47/fakeip-literal.jpg",
 		"http://0.0.0.0/zero.jpg",
 		"http://[::1]/v6loop.jpg",
 		"http://[::ffff:127.0.0.1]/mapped.jpg",
@@ -271,6 +274,9 @@ func TestValidateCoverURLAndHandleCoverSSRFProtection(t *testing.T) {
 
 	if err := srv.validateCoverURL(context.Background(), "https://cdn.example.com/poster.jpg"); err != nil {
 		t.Fatalf("expected public cover URL to be allowed, got %v", err)
+	}
+	if err := srv.validateCoverURL(context.Background(), "https://fakeip-cdn.example.com/poster.jpg"); err != nil {
+		t.Fatalf("expected public domain resolved to TUN Fake-IP (198.18.0.0/15) to be allowed, got %v", err)
 	}
 }
 

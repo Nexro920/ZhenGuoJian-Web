@@ -234,6 +234,17 @@ func TestHandleSourcesCheckAndVendorHLS(t *testing.T) {
 	}
 }
 
+func TestSourceProbePayload(t *testing.T) {
+	hg := sourceProbePayload("hongguo", "probe:hongguo", 7)
+	if hg["action"] != "recommendations" || hg["category"] != "find_drama" {
+		t.Fatalf("expected hongguo probe to request recommendations with category find_drama, got %+v", hg)
+	}
+	other := sourceProbePayload("hanxiaoquan", "probe:hanxiaoquan", 8)
+	if other["action"] != "catalog" || other["source"] != "hanxiaoquan" {
+		t.Fatalf("expected catalog probe for non-hongguo source, got %+v", other)
+	}
+}
+
 func TestBeginTranscodeSessionCancelsPreviousSameToken(t *testing.T) {
 	srv := newTestWebServer(t)
 

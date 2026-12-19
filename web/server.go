@@ -688,17 +688,27 @@ func serveImageFile(writer http.ResponseWriter, request *http.Request, filePath,
 	http.ServeContent(writer, request, filepath.Base(filePath), info.ModTime(), f)
 }
 
+var fakeIPBenchmarkPrefix = netip.MustParsePrefix("198.18.0.0/15") // RFC 2544; widely used by TUN proxies (Clash/Mihomo/sing-box) as Fake-IP
+
 var blockedCoverPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("100.64.0.0/10"),   // Carrier-Grade NAT (RFC 6598)
 	netip.MustParsePrefix("192.0.0.0/24"),    // IETF Protocol Assignments
 	netip.MustParsePrefix("192.0.2.0/24"),    // TEST-NET-1
-	netip.MustParsePrefix("198.18.0.0/15"),   // Benchmarking
+	fakeIPBenchmarkPrefix,                    // Benchmarking / Fake-IP
 	netip.MustParsePrefix("198.51.100.0/24"), // TEST-NET-2
 	netip.MustParsePrefix("203.0.113.0/24"),  // TEST-NET-3
 	netip.MustParsePrefix("240.0.0.0/4"),     // Reserved
 	netip.MustParsePrefix("255.255.255.255/32"),
 	netip.MustParsePrefix("64:ff9b::/96"),  // NAT64
 	netip.MustParsePrefix("2001:db8::/32"), // Documentation
+}
+
+func isFakeIPCoverAddr(ip net.IP) bool {
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return false
+	}
+	return fakeIPBenchmarkPrefix.Contains(addr.Unmap())
 }
 
 func isBlockedCoverIP(ip net.IP) bool {
@@ -765,6 +775,9 @@ func (srv *webAppServer) validateCoverURL(ctx context.Context, rawURL string) er
 	defer cancel()
 	if ips, lErr := lookup(lookupCtx, host); lErr == nil {
 		for _, ip := range ips {
+			if isFakeIPCoverAddr(ip) {
+				continue
+			}
 			if isBlockedCoverIP(ip) {
 				return errors.New("不允许访问内网或保留网段海报地址")
 			}
@@ -1227,10 +1240,7 @@ func (srv *webAppServer) serveH264Transcode(writer http.ResponseWriter, request 
 	}
 }
 
-func (srv *webAppServer) defaultSourceProbe(ctx context.Context, sourceID string) sourceCheckResult {
-	start := time.Now()
-	session := "probe:" + sourceID
-	seq := srv.rpcSeq.Add(1)
+func sourceProbePayload(sourceID, session string, seq int64) map[string]any {
 	payload := map[string]any{
 		"page":     1,
 		"force":    true,
@@ -1239,10 +1249,19 @@ func (srv *webAppServer) defaultSourceProbe(ctx context.Context, sourceID string
 	}
 	if sourceID == "hongguo" {
 		payload["action"] = "recommendations"
+		payload["category"] = "find_drama"
 	} else {
 		payload["action"] = "catalog"
 		payload["source"] = sourceID
 	}
+	return payload
+}
+
+func (srv *webAppServer) defaultSourceProbe(ctx context.Context, sourceID string) sourceCheckResult {
+	start := time.Now()
+	session := "probe:" + sourceID
+	seq := srv.rpcSeq.Add(1)
+	payload := sourceProbePayload(sourceID, session, seq)
 	rawReq, _ := json.Marshal(payload)
 
 	type probeOut struct {
@@ -1276,7 +1295,8 @@ func (srv *webAppServer) defaultSourceProbe(ctx context.Context, sourceID string
 		OK    bool   `json:"ok"`
 		Error string `json:"error"`
 		Data  struct {
-			Items []any `json:"items"`
+			Items   []any  `json:"items"`
+			Warning string `json:"warning"`
 		} `json:"data"`
 	}
 	res := sourceCheckResult{
@@ -1294,8 +1314,17 @@ func (srv *webAppServer) defaultSourceProbe(ctx context.Context, sourceID string
 		}
 		return res
 	}
-	res.OK = true
 	res.Count = len(env.Data.Items)
+	if res.Count == 0 {
+		warn := strings.TrimSpace(env.Data.Warning)
+		if warn != "" {
+			res.Error = warn
+		} else {
+			res.Error = "未返回有效剧目"
+		}
+		return res
+	}
+	res.OK = true
 	return res
 }
 
