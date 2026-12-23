@@ -1,6 +1,7 @@
 # 真果鉴 · 网页版 (ZhenGuoJian-Web)
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
+[![License: MITNC-1.0 (Maintainer Additions)](https://img.shields.io/badge/License-MITNC--1.0%20(Maintainer%20Additions)-red.svg)](LICENSE-NC)
 [![Go](https://img.shields.io/badge/Go-1.24%2B-00ADD8.svg)](https://go.dev/)
 [![PWA](https://img.shields.io/badge/Web-Responsive%20SPA%20%2F%20PWA-FF6B35.svg)](#快速开始)
 
@@ -182,4 +183,5 @@ ZhenGuoJian-Web/
 ## 开源协议与致谢
 
 - 本仓库复制并修改自 [**wzdyf1992/ZhenGuoJian-Web**](https://github.com/wzdyf1992/ZhenGuoJian-Web)，感谢原作者的开源贡献。
-- 原项目核心站源框架改编自 [fish2018](https://github.com/fish2018) 的开源代码，整体以 [**GNU General Public License v3.0 (GPL-3.0)**](LICENSE) 协议发布。第三方依赖（包括预置的 FFmpeg 组件）遵循各自的开源许可证。
+- **原项目及 GPL 衍生代码**：原项目核心站源框架改编自 [fish2018](https://github.com/fish2018) 的开源代码，原项目代码及基于上游代码修改衍生的程序部分严格保留并遵循 [**GNU General Public License v3.0 (GPL-3.0)**](LICENSE)（不对 GPL-3.0 代码附加违反 GPLv3 第 7 条的额外限制）。第三方依赖（包括预置的 FFmpeg 组件）遵循各自的开源许可证。
+- **本仓库维护者原创内容（NC 协议）**：由本仓库维护者（`Nexro920`）原创且可独立拆分的新增内容（包括文档说明、独立批处理/辅助脚本、配置与文本数据挖掘保留权利等），在符合法律及不与 GPL-3.0 冲突的前提下适用 [**MIT + NO CLAUDE License (MITNC-1.0)**](LICENSE-NC)（`LicenseRef-MITNC-1.0`）。
