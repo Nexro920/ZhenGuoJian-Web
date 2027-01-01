@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+	"time"
 )
 
 func withUpdateServer(t *testing.T, handler http.HandlerFunc) *nativeEngine {
@@ -100,6 +101,45 @@ func TestNativeCheckUpdateFromGitHubVersion(t *testing.T) {
 	update, err = engine.checkUpdate(context.Background(), "1.0.15+115")
 	if err != nil || update.Available {
 		t.Fatalf("expected no update on newer local version, got %+v err=%v", update, err)
+	}
+}
+
+func TestNativeCheckUpdateGitHubConcurrentRace(t *testing.T) {
+	slowMirror := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(2 * time.Second):
+			_, _ = w.Write([]byte("1.0.15+115\n"))
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(slowMirror.Close)
+
+	fastMirror := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("1.0.15+115\n"))
+	}))
+	t.Cleanup(fastMirror.Close)
+
+	prevServer := nativeUpdateServer
+	prevURLs := nativeGitHubVersionURLs
+	nativeUpdateServer = ""
+	nativeGitHubVersionURLs = []string{slowMirror.URL, fastMirror.URL}
+	t.Cleanup(func() {
+		nativeUpdateServer = prevServer
+		nativeGitHubVersionURLs = prevURLs
+	})
+
+	engine, err := newNativeEngine(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	update, err := engine.checkUpdate(context.Background(), "1.0.14+114")
+	elapsed := time.Since(start)
+	if err != nil || !update.Available || update.Version != "1.0.15+115" {
+		t.Fatalf("expected fast race winner, got %+v err=%v", update, err)
+	}
+	if elapsed >= 1500*time.Millisecond {
+		t.Fatalf("expected concurrent race to finish before slow mirror (2s), took %v", elapsed)
 	}
 }
 

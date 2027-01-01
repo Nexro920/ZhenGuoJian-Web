@@ -209,58 +209,92 @@ func (engine *nativeEngine) fetchLatest(ctx context.Context, server string) (nat
 }
 
 func (engine *nativeEngine) fetchLatestFromGitHub(ctx context.Context) (nativeUpdate, error) {
-	var lastErr error
+	type probeTask struct {
+		url    string
+		direct bool
+	}
+	var tasks []probeTask
 	for _, rawURL := range nativeGitHubVersionURLs {
 		rawURL = strings.TrimSpace(rawURL)
 		if rawURL == "" {
 			continue
 		}
-		if ctx.Err() != nil {
-			return nativeUpdate{}, ctx.Err()
-		}
-		attemptCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-		request, err := http.NewRequestWithContext(attemptCtx, http.MethodGet, rawURL, nil)
-		if err != nil {
-			cancel()
-			lastErr = err
-			continue
-		}
-		request.Header.Set("Accept", "text/plain")
-		request.Header.Set("Cache-Control", "no-cache")
-		response, err := engine.downloader.client.Do(request)
-		if err != nil && ctx.Err() == nil && engine.downloader.proxyRouter != nil {
-			if proxy, proxyErr := engine.downloader.proxyRouter.proxy(request); proxyErr == nil && proxy != nil {
-				cancel()
-				attemptCtx, cancel = context.WithTimeout(context.WithValue(ctx, forceDirectKey{}, true), 8*time.Second)
-				response, err = engine.downloader.client.Do(request.Clone(attemptCtx))
+		tasks = append(tasks, probeTask{url: rawURL, direct: false})
+		if engine.downloader != nil && engine.downloader.proxyRouter != nil {
+			if probeReq, err := http.NewRequest(http.MethodGet, rawURL, nil); err == nil {
+				if proxy, proxyErr := engine.downloader.proxyRouter.proxy(probeReq); proxyErr == nil && proxy != nil {
+					tasks = append(tasks, probeTask{url: rawURL, direct: true})
+				}
 			}
 		}
-		if err != nil {
+	}
+	if len(tasks) == 0 {
+		return nativeUpdate{}, errors.New("检查更新失败：暂无可用更新源")
+	}
+
+	raceCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+
+	type probeResult struct {
+		update nativeUpdate
+		err    error
+	}
+	results := make(chan probeResult, len(tasks))
+
+	for _, task := range tasks {
+		go func(t probeTask) {
+			reqCtx := raceCtx
+			if t.direct {
+				reqCtx = context.WithValue(reqCtx, forceDirectKey{}, true)
+			}
+			request, err := http.NewRequestWithContext(reqCtx, http.MethodGet, t.url, nil)
+			if err != nil {
+				results <- probeResult{err: err}
+				return
+			}
+			request.Header.Set("Accept", "text/plain")
+			request.Header.Set("Cache-Control", "no-cache")
+			response, err := engine.downloader.client.Do(request)
+			if err != nil {
+				results <- probeResult{err: err}
+				return
+			}
+			body, readErr := io.ReadAll(io.LimitReader(response.Body, 128))
+			response.Body.Close()
+			if readErr != nil {
+				results <- probeResult{err: readErr}
+				return
+			}
+			if response.StatusCode != http.StatusOK {
+				results <- probeResult{err: fmt.Errorf("检查更新失败：HTTP %d", response.StatusCode)}
+				return
+			}
+			version := strings.TrimSpace(string(body))
+			if _, valid := nativeAppBuildNumber(version); !valid {
+				results <- probeResult{err: errors.New("检查更新失败：远端版本号格式无效")}
+				return
+			}
+			results <- probeResult{
+				update: nativeUpdate{
+					Available: true,
+					Version:   version,
+					URL:       nativeRepoURL,
+				},
+			}
+		}(task)
+	}
+
+	var lastErr error
+	for range tasks {
+		res := <-results
+		if res.err == nil {
 			cancel()
-			lastErr = err
-			continue
+			return res.update, nil
 		}
-		body, readErr := io.ReadAll(io.LimitReader(response.Body, 128))
-		response.Body.Close()
-		cancel()
-		if readErr != nil {
-			lastErr = readErr
-			continue
-		}
-		if response.StatusCode != http.StatusOK {
-			lastErr = fmt.Errorf("检查更新失败：HTTP %d", response.StatusCode)
-			continue
-		}
-		version := strings.TrimSpace(string(body))
-		if _, valid := nativeAppBuildNumber(version); !valid {
-			lastErr = errors.New("检查更新失败：远端版本号格式无效")
-			continue
-		}
-		return nativeUpdate{
-			Available: true,
-			Version:   version,
-			URL:       nativeRepoURL,
-		}, nil
+		lastErr = res.err
+	}
+	if ctx.Err() != nil {
+		return nativeUpdate{}, ctx.Err()
 	}
 	if lastErr == nil {
 		lastErr = errors.New("检查更新失败：暂无可用更新源")

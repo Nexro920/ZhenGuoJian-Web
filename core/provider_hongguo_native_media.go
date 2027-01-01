@@ -198,13 +198,13 @@ func selectHongguoAppMedia(model map[string]any) (providerMedia, error) {
 		score int
 	}
 	var choices []scoredMedia
+	var vvcChoices []scoredMedia
 	for _, row := range variants {
 		variant, _ := row.(map[string]any)
 		meta := nestedMap(variant, "video_meta")
 		codec := strings.ToLower(mapString(meta, "codec_type"))
-		if codec == "bytevc2" || strings.Contains(strings.ToLower(mapString(variant, "gear_des_key")), "bytevc2") {
-			continue
-		}
+		isVVC := codec == "bytevc2" || codec == "vvc" || codec == "vvc1" ||
+			strings.Contains(strings.ToLower(mapString(variant, "gear_des_key")), "bytevc2")
 		addresses := hongguoMediaAddresses(variant)
 		if len(addresses) == 0 {
 			continue
@@ -227,10 +227,12 @@ func selectHongguoAppMedia(model map[string]any) (providerMedia, error) {
 			height = width
 		}
 		media.Quality = height
-		switch codec {
-		case "h264", "avc1", "avc3":
+		switch {
+		case isVVC:
+			media.Codec = "vvc"
+		case codec == "h264" || codec == "avc1" || codec == "avc3":
 			media.Codec = "h264"
-		case "bytevc1", "hevc", "h265", "hvc1", "hev1":
+		case codec == "bytevc1" || codec == "hevc" || codec == "h265" || codec == "hvc1" || codec == "hev1":
 			media.Codec = "hevc"
 		}
 		quality := height * 10
@@ -239,13 +241,32 @@ func selectHongguoAppMedia(model map[string]any) (providerMedia, error) {
 		}
 		for _, address := range addresses {
 			media.URL = address
-			choices = append(choices, scoredMedia{media: media, score: quality})
+			if isVVC {
+				vvcChoices = append(vvcChoices, scoredMedia{media: media, score: quality})
+			} else {
+				choices = append(choices, scoredMedia{media: media, score: quality})
+			}
 		}
 	}
 	if len(choices) > 0 {
 		sort.SliceStable(choices, func(i, j int) bool { return choices[i].score > choices[j].score })
 		selected := choices[0].media
 		for _, choice := range choices {
+			selected.Variants = append(selected.Variants, choice.media)
+		}
+		return selected, nil
+	}
+	if len(vvcChoices) > 0 {
+		sort.SliceStable(vvcChoices, func(i, j int) bool { return vvcChoices[i].score > vvcChoices[j].score })
+		selected := vvcChoices[0].media
+		// 仅返回 VVC 编码时优先选择 <= 720p 的档位以降低实时转码耗时。
+		for _, choice := range vvcChoices {
+			if choice.media.Quality > 0 && choice.media.Quality <= 720 {
+				selected = choice.media
+				break
+			}
+		}
+		for _, choice := range vvcChoices {
 			selected.Variants = append(selected.Variants, choice.media)
 		}
 		return selected, nil

@@ -1165,7 +1165,17 @@
       if (!isTranscoded) {
         this.baseStreamUrl = rawUrl;
         this.transcodeOffset = 0;
-        if (plan.codec === "hevc" && !this.triedTranscode && window.ZGJApp && window.ZGJApp.ffmpegReady) {
+        if (plan.codec === "vvc" && !this.triedTranscode && window.ZGJApp && window.ZGJApp.ffmpegReady) {
+          const startSec = this.resumePosition > 1 ? Math.floor(this.resumePosition * 10) / 10 : 0;
+          const transUrl = this._buildTranscodedUrl(startSec);
+          if (transUrl) {
+            this.triedTranscode = true;
+            this.transcodeOffset = startSec;
+            this.resumePosition = 0;
+            plan = { ...plan, isHls: false, url: transUrl };
+            this.plan = plan;
+          }
+        } else if (plan.codec === "hevc" && !this.triedTranscode && window.ZGJApp && window.ZGJApp.ffmpegReady) {
           const canHevc = await this._canBrowserDecodeHevc();
           if (epoch !== this.resolveEpoch || startAttach !== this.attachEpoch || !this.active) return;
           if (!canHevc) {
@@ -1342,6 +1352,7 @@
       this.handlingFailureEpoch = curAttach;
       const epoch = this.resolveEpoch;
 
+      const vvcUnsupported = this.plan.codec === "vvc";
       let hevcUnsupported = this.plan.codec === "hevc";
       if (!failedUrl.includes("transcode=h264") && !this.plan.local && !this.plan.isHls && this.probedHlsForUrl !== failedUrl) {
         this.probedHlsForUrl = failedUrl;
@@ -1371,7 +1382,7 @@
       if (epoch !== this.resolveEpoch || curAttach !== this.attachEpoch || !this.active) return;
 
       let transcodeThrew = false;
-      if ((errCode === 3 || errCode === 4) && !failedUrl.includes("transcode=h264") && (hevcUnsupported || this.plan.local || this.plan.isHls)) {
+      if ((errCode === 3 || errCode === 4) && !failedUrl.includes("transcode=h264") && (vvcUnsupported || hevcUnsupported || this.plan.local || this.plan.isHls)) {
         if (hevcUnsupported) {
           window._zgjHevcUnsupported = true;
         }
@@ -1390,7 +1401,9 @@
       if (!transcodeThrew && curAttach !== this.attachEpoch) return;
 
       API.addLog(`[播放器] 原生解码或网络错误 (code=${errCode}) url=${failedUrl}`);
-      const msg = hevcUnsupported
+      const msg = vvcUnsupported
+        ? "当前视频为 VVC (H.266) 编码，浏览器无法直接解码，请在服务端安装支持 VVC 的 FFmpeg 开启自动转码"
+        : hevcUnsupported
         ? "当前浏览器不支持 HEVC (H.265) 视频硬件解码，请使用最新版 Edge / Chrome / Safari，或在服务端安装 FFmpeg 开启兼容转码"
         : "媒体解码或网络读取失败";
       await this._handleMediaFailure(msg, this.attachEpoch, false);
@@ -1671,7 +1684,7 @@
 
       const sv = this.standbyVideo;
       const url = plan.url;
-      if (plan.codec === "hevc" && window.ZGJApp && window.ZGJApp.ffmpegReady && !(await this._canBrowserDecodeHevc())) {
+      if ((plan.codec === "vvc" || (plan.codec === "hevc" && !(await this._canBrowserDecodeHevc()))) && window.ZGJApp && window.ZGJApp.ffmpegReady) {
         if (sbEpoch === this.standbyEpoch) {
           this.standbyKey = "";
           this.standbyPlan = null;

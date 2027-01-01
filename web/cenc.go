@@ -195,7 +195,16 @@ func parseAndUnwrapSTSD(data []byte, stsd mp4Box) (cencTrackConfig, bool) {
 				}
 			}
 			if len(origFormat) == 4 {
-				copy(data[entry.start+4:entry.start+8], origFormat)
+				if origFormat == "bvc2" {
+					copy(data[entry.start+4:entry.start+8], "vvc1")
+					for _, sub := range children {
+						if sub.boxType == "bvcC" && sub.start+8 <= len(data) {
+							copy(data[sub.start+4:sub.start+8], "vvcC")
+						}
+					}
+				} else {
+					copy(data[entry.start+4:entry.start+8], origFormat)
+				}
 			}
 			turnBoxIntoFree(data, child)
 		}

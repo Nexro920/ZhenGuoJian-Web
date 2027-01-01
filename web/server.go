@@ -49,12 +49,14 @@ type webAppServer struct {
 	store             *webStore
 	diary             *webDiary
 	cenc              *cencStreamManager
+	vvc               *vvcTranscodeManager
 	heicCompat        *heicCompatManager
 	converter         *conversionWorker
 	streamClient      *http.Client
 	planMu            sync.Mutex
 	plans             map[string]cachedPlaybackPlan
 	encryptedHLS      map[string]time.Time
+	streamCodecs      map[string]string
 	coverMu           sync.Mutex
 	knownCovers       map[string]string
 	transcodeMu       sync.Mutex
@@ -94,6 +96,7 @@ func newWebAppServer(version string, disableImages bool, uiOverrideDir, tempDir 
 		store:         store,
 		diary:         diary,
 		cenc:          cenc,
+		vvc:           newVVCTranscodeManager(tempDir),
 		heicCompat:    newHEICCompatManager(filepath.Dir(tempDir)),
 		converter:     newConversionWorker(diary),
 		streamClient: &http.Client{
@@ -107,6 +110,7 @@ func newWebAppServer(version string, disableImages bool, uiOverrideDir, tempDir 
 		},
 		plans:           map[string]cachedPlaybackPlan{},
 		encryptedHLS:    map[string]time.Time{},
+		streamCodecs:    map[string]string{},
 		knownCovers:     map[string]string{},
 		transcodeActive: map[string]transcodeSessionEntry{},
 		transcodeSlots:  make(chan struct{}, 2),
@@ -286,6 +290,31 @@ func (srv *webAppServer) isEncryptedHLS(streamToken string) bool {
 	return ok
 }
 
+func (srv *webAppServer) markStreamCodec(streamToken, codec string) {
+	if streamToken == "" || codec == "" {
+		return
+	}
+	srv.planMu.Lock()
+	if srv.streamCodecs == nil {
+		srv.streamCodecs = map[string]string{}
+	}
+	if len(srv.streamCodecs) > 128 {
+		srv.streamCodecs = map[string]string{}
+	}
+	srv.streamCodecs[streamToken] = strings.ToLower(strings.TrimSpace(codec))
+	srv.planMu.Unlock()
+}
+
+func (srv *webAppServer) streamCodec(streamToken string) string {
+	if streamToken == "" {
+		return ""
+	}
+	srv.planMu.Lock()
+	codec := srv.streamCodecs[streamToken]
+	srv.planMu.Unlock()
+	return codec
+}
+
 func (srv *webAppServer) dropCachedPlan(session string) cachedPlaybackPlan {
 	if session == "" {
 		return cachedPlaybackPlan{}
@@ -295,11 +324,13 @@ func (srv *webAppServer) dropCachedPlan(session string) cachedPlaybackPlan {
 	delete(srv.plans, session)
 	if ok && plan.streamToken != "" {
 		delete(srv.encryptedHLS, plan.streamToken)
+		delete(srv.streamCodecs, plan.streamToken)
 	}
 	srv.planMu.Unlock()
 	if ok && plan.streamToken != "" {
 		srv.cancelTranscodeSession(plan.streamToken)
 		srv.cenc.releaseToken(plan.streamToken)
+		srv.vvc.releaseToken(plan.streamToken)
 	}
 	return plan
 }
@@ -334,6 +365,9 @@ func (srv *webAppServer) close() {
 	}
 	if srv.heicCompat != nil {
 		srv.heicCompat.close()
+	}
+	if srv.vvc != nil {
+		srv.vvc.close()
 	}
 	if srv.cenc != nil {
 		srv.cenc.close()
@@ -383,9 +417,13 @@ func (srv *webAppServer) rewritePlanForBrowser(planMap map[string]any, dramaID s
 			assetName = parts[1]
 		}
 		isHLS := strings.HasSuffix(strings.ToLower(assetName), ".m3u8")
+		codec, _ := planMap["codec"].(string)
+		if codec != "" {
+			srv.markStreamCodec(streamToken, codec)
+		}
 		if keyHex != "" {
 			srv.cenc.registerKey(streamToken, keyHex)
-			if !isHLS && assetName != "" {
+			if !isHLS && assetName != "" && !strings.EqualFold(codec, "vvc") {
 				srv.cenc.warmMetadata(streamToken+"/"+assetName, origin+"/"+rel)
 			}
 		}
@@ -982,6 +1020,10 @@ func (srv *webAppServer) handleStream(writer http.ResponseWriter, request *http.
 	upstreamURL := origin + "/" + streamToken + "/" + assetName
 
 	if request.URL.Query().Get("transcode") == "h264" {
+		if srv.streamCodec(streamToken) == "vvc" && !strings.HasSuffix(strings.ToLower(assetName), ".m3u8") {
+			srv.serveVVCTranscode(writer, request, streamToken, upstreamURL, srv.cenc.keyForToken(streamToken), request.URL.Query().Get("start"))
+			return
+		}
 		srv.serveH264Transcode(writer, request, streamToken, upstreamURL, srv.cenc.keyForToken(streamToken), request.URL.Query().Get("start"), strings.HasSuffix(strings.ToLower(assetName), ".m3u8"))
 		return
 	}
