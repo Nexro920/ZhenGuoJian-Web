@@ -2685,6 +2685,38 @@
               </div>
               <div class="setting-row">
                 <div>
+                  <div class="setting-label">弹幕字号缩放</div>
+                  <div class="setting-desc">按播放器画面尺寸自适应缩放，并可在此微调全局字号</div>
+                </div>
+                <select class="text-input" data-pb-num="danmakuScale" style="width:auto;flex:0 0 auto;">
+                  ${[
+                    [0.8, "小 (80%)"],
+                    [1.0, "标准 (100%)"],
+                    [1.25, "大 (125%)"],
+                    [1.5, "特大 (150%)"]
+                  ]
+                    .map(([v, label]) => `<option value="${v}" ${(Number(pb.danmakuScale) || 1.0) === v ? "selected" : ""}>${label}</option>`)
+                    .join("")}
+                </select>
+              </div>
+              <div class="setting-row">
+                <div>
+                  <div class="setting-label">弹幕不透明度</div>
+                  <div class="setting-desc">调节弹幕显示浓淡，降低可减少对画面的遮挡</div>
+                </div>
+                <select class="text-input" data-pb-num="danmakuOpacity" style="width:auto;flex:0 0 auto;">
+                  ${[
+                    [0.4, "极淡 (40%)"],
+                    [0.6, "较淡 (60%)"],
+                    [0.8, "适中 (80%)"],
+                    [1.0, "清晰 (100%)"]
+                  ]
+                    .map(([v, label]) => `<option value="${v}" ${(Number(pb.danmakuOpacity) || 1.0) === v ? "selected" : ""}>${label}</option>`)
+                    .join("")}
+                </select>
+              </div>
+              <div class="setting-row">
+                <div>
                   <div class="setting-label">后台预加载下一集</div>
                   <div class="setting-desc">播放当前集时提前解析并预热下一集首段媒体</div>
                 </div>

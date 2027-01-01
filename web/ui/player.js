@@ -5,9 +5,51 @@
   const API = window.ZGJApi;
 
   const SPEEDS = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0];
+  const DANMAKU_SCALES = [
+    { value: 0.8, label: "小" },
+    { value: 1.0, label: "标准" },
+    { value: 1.25, label: "大" },
+    { value: 1.5, label: "特大" }
+  ];
+  const DANMAKU_OPACITIES = [
+    { value: 0.4, label: "40%" },
+    { value: 0.6, label: "60%" },
+    { value: 0.8, label: "80%" },
+    { value: 1.0, label: "100%" }
+  ];
   const DEFAULT_VOLUME = 1 / 3;
   const VOLUME_STORAGE_KEY = "zgj_player_volume";
   const DANMAKU_WINDOW_MS = 30000;
+
+  function normalizeDanmakuScale(raw) {
+    const num = Number(raw);
+    if (!Number.isFinite(num) || num <= 0) return 1.0;
+    let best = DANMAKU_SCALES[1].value;
+    let minDiff = Infinity;
+    for (const item of DANMAKU_SCALES) {
+      const diff = Math.abs(item.value - num);
+      if (diff < minDiff) {
+        minDiff = diff;
+        best = item.value;
+      }
+    }
+    return best;
+  }
+
+  function normalizeDanmakuOpacity(raw) {
+    const num = Number(raw);
+    if (!Number.isFinite(num) || num <= 0) return 1.0;
+    let best = DANMAKU_OPACITIES[DANMAKU_OPACITIES.length - 1].value;
+    let minDiff = Infinity;
+    for (const item of DANMAKU_OPACITIES) {
+      const diff = Math.abs(item.value - num);
+      if (diff < minDiff) {
+        minDiff = diff;
+        best = item.value;
+      }
+    }
+    return best;
+  }
 
   const HLS_CDNS = [
     "/vendor/hls.min.js",
@@ -114,6 +156,8 @@
       this.muted = false;
       this.brightness = 1.0;
       this.danmakuEnabled = true;
+      this.danmakuScale = 1.0;
+      this.danmakuOpacity = 1.0;
       this.danmakuBuckets = new Map();
       this.danmakuFired = new Set();
       this.danmakuLoadingKey = "";
@@ -374,6 +418,7 @@
         fsBtn.textContent = full ? "退出全屏" : "⛶ 全屏";
         fsBtn.classList.toggle("active", full);
       }
+      this._syncDanmakuStyle();
     }
 
     prefs() {
@@ -384,6 +429,8 @@
         quality: Number(pb.quality) >= 0 ? Number(pb.quality) : 0,
         autoAdvance: pb.autoAdvance !== false,
         danmaku: pb.danmaku !== false,
+        danmakuScale: normalizeDanmakuScale(pb.danmakuScale),
+        danmakuOpacity: normalizeDanmakuOpacity(pb.danmakuOpacity),
         preload: pb.preload !== false,
         doubleTapSeek: pb.doubleTapSeek !== false,
         swipeLevels: pb.swipeLevels !== false,
@@ -422,6 +469,8 @@
       this.preferredQuality = p.quality;
       this.speed = p.speed;
       this.danmakuEnabled = p.danmaku;
+      this.danmakuScale = p.danmakuScale;
+      this.danmakuOpacity = p.danmakuOpacity;
       this.preferredRouteIndex = 0;
       this.initialStartIndex = 0;
       this.onStateUpdate = onStateUpdate || null;
@@ -1623,6 +1672,34 @@
       this._syncUI();
     }
 
+    changeDanmakuScale(scale) {
+      const next = normalizeDanmakuScale(scale);
+      this.danmakuScale = next;
+      this._syncDanmakuStyle();
+      API.updateUserSettings({ playback: { danmakuScale: next } })
+        .then((res) => {
+          if (res.state && this.onStateUpdate) this.onStateUpdate(res.state);
+        })
+        .catch(() => {});
+      const item = DANMAKU_SCALES.find((s) => s.value === next);
+      if (item) this._flashHud(`弹幕字号：${item.label}`, 900);
+      this._syncUI();
+    }
+
+    changeDanmakuOpacity(opacity) {
+      const next = normalizeDanmakuOpacity(opacity);
+      this.danmakuOpacity = next;
+      this._syncDanmakuStyle();
+      API.updateUserSettings({ playback: { danmakuOpacity: next } })
+        .then((res) => {
+          if (res.state && this.onStateUpdate) this.onStateUpdate(res.state);
+        })
+        .catch(() => {});
+      const item = DANMAKU_OPACITIES.find((s) => s.value === next);
+      if (item) this._flashHud(`弹幕不透明度：${item.label}`, 900);
+      this._syncUI();
+    }
+
     _queueNextPreload(delayMs) {
       clearTimeout(this.preloadDelayTimer);
       if (!this.active || !this.prefs().preload) return;
@@ -1767,9 +1844,48 @@
       }
     }
 
+    _computeDanmakuMetrics(layer) {
+      const stage = (this.shell && this.shell.querySelector(".player-stage")) || (layer && layer.parentElement);
+      const stageWidth = Math.max(240, Math.round((stage && stage.clientWidth) || (layer && layer.clientWidth) || 960));
+      const stageHeight = Math.max(180, Math.round((stage && stage.clientHeight) || ((layer && layer.clientHeight) ? layer.clientHeight * 2 : 540)));
+      const layerHeight = Math.max(80, Math.round((layer && layer.clientHeight) || stageHeight * 0.5));
+      const ref = Math.min(stageWidth, stageHeight * 1.45);
+      const baseFontSize = Math.max(18, Math.min(36, Math.round(14 + ref * 0.0115)));
+      const scale = normalizeDanmakuScale(this.danmakuScale);
+      const fontSize = Math.max(15, Math.min(52, Math.round(baseFontSize * scale)));
+      const trackHeight = Math.max(24, Math.round(fontSize * 1.42));
+      const trackCount = Math.max(2, Math.min(8, Math.floor(Math.max(trackHeight, layerHeight - 8) / trackHeight)));
+      return { stageWidth, stageHeight, layerHeight, fontSize, trackHeight, trackCount };
+    }
+
+    _syncDanmakuStyle() {
+      const layer = this.shell && this.shell.querySelector(".danmaku-layer");
+      if (!layer) return null;
+      const metrics = this._computeDanmakuMetrics(layer);
+      layer.style.setProperty("--dm-font-size", `${metrics.fontSize}px`);
+      layer.style.setProperty("--dm-opacity", String(normalizeDanmakuOpacity(this.danmakuOpacity)));
+      if (this.danmakuTracks.length !== metrics.trackCount) {
+        const nextTracks = new Array(metrics.trackCount).fill(0);
+        const copyLen = Math.min(this.danmakuTracks.length, nextTracks.length);
+        for (let i = 0; i < copyLen; i++) {
+          nextTracks[i] = this.danmakuTracks[i];
+        }
+        this.danmakuTracks = nextTracks;
+      }
+      layer.querySelectorAll(".danmaku-bullet").forEach((el) => {
+        const track = Number(el.dataset.track);
+        if (Number.isInteger(track) && track >= 0) {
+          el.style.top = `${Math.min(track, metrics.trackCount - 1) * metrics.trackHeight + 4}px`;
+        }
+      });
+      return metrics;
+    }
+
     _spawnDanmakuBullet(text) {
       const layer = this.shell && this.shell.querySelector(".danmaku-layer");
       if (!layer || !text) return;
+      const metrics = this._syncDanmakuStyle();
+      if (!metrics) return;
       const now = performance.now();
       let chosenTrack = -1;
       for (let i = 0; i < this.danmakuTracks.length; i++) {
@@ -1779,17 +1895,25 @@
         }
       }
       if (chosenTrack < 0) return;
-      const durationSec = Math.max(4.5, 8.0 / Math.max(0.75, this.speed));
-      this.danmakuTracks[chosenTrack] = now + durationSec * 240;
 
       const el = document.createElement("div");
       el.className = "danmaku-bullet";
+      el.dataset.track = String(chosenTrack);
       el.textContent = String(text).slice(0, 120);
-      el.style.top = `${chosenTrack * 28 + 4}px`;
-      const stageWidth = layer.offsetWidth || layer.clientWidth || 960;
-      el.style.setProperty("--dm-dist", `-${stageWidth + 640}px`);
-      el.style.animationDuration = `${durationSec.toFixed(2)}s`;
+      el.style.top = `${chosenTrack * metrics.trackHeight + 4}px`;
       layer.appendChild(el);
+
+      const bulletWidth = Math.ceil(el.offsetWidth || el.textContent.length * metrics.fontSize);
+      const totalDist = metrics.stageWidth + bulletWidth + 48;
+      const baseSpeedPx = Math.max(125, Math.min(240, metrics.stageWidth * 0.145 + 32)) * Math.max(0.75, Math.min(2.0, this.speed));
+      const durationSec = Math.max(4.5, totalDist / baseSpeedPx);
+      const gapPx = Math.max(48, Math.round(metrics.fontSize * 2.2));
+      const clearTimeMs = ((bulletWidth + gapPx) / baseSpeedPx) * 1000;
+      this.danmakuTracks[chosenTrack] = now + Math.max(1200, clearTimeMs);
+
+      el.style.setProperty("--dm-dist", `-${totalDist}px`);
+      el.style.animationDuration = `${durationSec.toFixed(2)}s`;
+      el.classList.add("is-moving");
       el.addEventListener("animationend", () => el.remove(), { once: true });
     }
 
@@ -1959,6 +2083,12 @@
                   </div>
                   <div class="player-ctrl-extra">
                     <button class="p-btn" data-act="danmaku">弹幕</button>
+                    <select class="p-btn p-dm-size-sel" title="弹幕字号" style="border:none;outline:none;">
+                      ${DANMAKU_SCALES.map((s) => `<option value="${s.value}" style="color:#000;">字号 ${s.label}</option>`).join("")}
+                    </select>
+                    <select class="p-btn p-dm-opacity-sel" title="弹幕不透明度" style="border:none;outline:none;">
+                      ${DANMAKU_OPACITIES.map((s) => `<option value="${s.value}" style="color:#000;">不透明 ${s.label}</option>`).join("")}
+                    </select>
                     <select class="p-btn p-quality-sel" style="border:none;outline:none;"></select>
                     <select class="p-btn p-speed-sel" style="border:none;outline:none;">
                       ${SPEEDS.map((s) => `<option value="${s}" style="color:#000;">${s}x</option>`).join("")}
@@ -2227,6 +2357,12 @@
         this._applyVolume(val / 100, true);
       });
 
+      root.querySelector(".p-dm-size-sel").addEventListener("change", (e) => {
+        this.changeDanmakuScale(Number(e.target.value));
+      });
+      root.querySelector(".p-dm-opacity-sel").addEventListener("change", (e) => {
+        this.changeDanmakuOpacity(Number(e.target.value));
+      });
       root.querySelector(".p-speed-sel").addEventListener("change", (e) => {
         this.changeSpeed(Number(e.target.value));
       });
@@ -2814,13 +2950,26 @@
       }
 
       const dmBtn = this.shell.querySelector('[data-act="danmaku"]');
+      const dmSizeSel = this.shell.querySelector(".p-dm-size-sel");
+      const dmOpacitySel = this.shell.querySelector(".p-dm-opacity-sel");
       if (this.drama.source === "hongguo") {
         dmBtn.classList.remove("hidden");
         dmBtn.classList.toggle("active", this.danmakuEnabled);
         dmBtn.textContent = this.danmakuEnabled ? "弹幕 开" : "弹幕 关";
+        if (dmSizeSel) {
+          dmSizeSel.classList.toggle("hidden", !this.danmakuEnabled);
+          dmSizeSel.value = String(this.danmakuScale);
+        }
+        if (dmOpacitySel) {
+          dmOpacitySel.classList.toggle("hidden", !this.danmakuEnabled);
+          dmOpacitySel.value = String(this.danmakuOpacity);
+        }
       } else {
         dmBtn.classList.add("hidden");
+        if (dmSizeSel) dmSizeSel.classList.add("hidden");
+        if (dmOpacitySel) dmOpacitySel.classList.add("hidden");
       }
+      this._syncDanmakuStyle();
 
       const wideBtn = this.shell.querySelector(".p-wide-btn");
       wideBtn.classList.toggle("active", this.wideMode);
