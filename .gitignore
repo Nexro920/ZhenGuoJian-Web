@@ -4,6 +4,7 @@
 /zhenguojian-web
 *-data/
 *.exe
+*.exe~
 !/zhenguojian-web.exe
 !/bin/*.exe
 *.out

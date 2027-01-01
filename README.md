@@ -7,9 +7,7 @@
 
 **真果鉴网页版**是一款基于纯 Go 静态编译（`CGO_ENABLED=0`）的跨平台短剧与影视自托管 Web 应用。程序内嵌多站源请求签名引擎、实时音视频流解密重封装服务与响应式 PWA 前端；本仓库在此基础上提供 Windows 开箱即用整合包（预编译 `zhenguojian-web.exe`、一键脚本与 `bin/` 下 FFmpeg 组件），在电脑、手机、平板或智能电视浏览器中即可直接使用。
 
-> **仓库说明**：本仓库基于原项目 [**wzdyf1992/ZhenGuoJian-Web**](https://github.com/wzdyf1992/ZhenGuoJian-Web) 复制并维护，在保留原有特性与 GPL-3.0 开源协议的基础上，针对 Windows 开箱即用、全站源解锁、多站源解析兼容性、HEVC 无画面转码与前端分页体验修复了若干问题。
->
-> **姐妹项目联动**：移动端 / 电视端原生客户端（Android / Android TV 独立 APK，内置全站源默认开放、纯 Go CENC 实时解密、ExoPlayer 硬解与播放线路记忆）见 [**Nexro920/ZhenGuoJian-Mobile**](https://github.com/Nexro920/ZhenGuoJian-Mobile)。网页版与移动端共用同源核心，且备份文件（`schema: 1`）完全互通。
+> **仓库说明**：本仓库基于原项目 [**wzdyf1992/ZhenGuoJian-Web**](https://github.com/wzdyf1992/ZhenGuoJian-Web) 复制并维护，在保留原有特性与 GPL-3.0 开源协议的基础上，针对 Windows 开箱即用、站源解析升级、HEVC 无画面转码、GitHub 自动更新检测与前端分页体验做了持续修复与增强。
 
 ---
 
@@ -21,10 +19,14 @@
   - 仓库直接提供预编译的 `zhenguojian-web.exe`、一键启动脚本 `一键启动.bat`、后台静默启动脚本 `后台启动.bat`、一键停止脚本 `停止服务.bat` 以及源码重编译脚本 `重新编译并启动.bat`，Windows 用户获取完整仓库后无需配置 Go 环境即可直接运行。
   - 仓库内置 `bin/` 目录（包含 `ffmpeg.exe`、`ffprobe.exe` 及配套 DLL），开箱即可支持浏览器不支持编码的视频实时转码播放（若未携带 `bin/`，则自动回退系统 `PATH` 中的 FFmpeg 或原生流播放）。
   - 改进启动体验（[web/main.go](web/main.go)）：数据默认直接存放在项目/程序同级 `data/` 目录；启动默认自动打开浏览器（`-open=true`）；若检测到默认端口已有实例运行则直接唤起页面；未手动指定端口且 `7080` 被占用时自动顺延尝试 `7081`–`7100`。
-- **全站源默认解锁、站源解析修复与连通性检测**：
-  - 将 [web/store.go](web/store.go) 中原本标记为受限（`Restricted: true`）的 7 个站源（黄豆、剧果、野果、帝果、黄果视频、黄果 AI、黄果旧版）全部改为 `Restricted: false`，内置全部 11 个站源开箱即用。
-  - 修复部分站源（如黄果边缘协议 `dx150-edge-v1` / HTTP 410、剧果分类、青空/Sorani 分页、野果、韩小圈、黄豆及离线 AI 分类等）在分类浏览、分页检索或视频地址解析时直接失败的问题。
-  - 在「设置 › 站源」新增「检测全部站源」功能（`POST /api/sources/check`），可并发探测所有内置站源的可用性与响应耗时。
+- **站源解析升级、默认解锁与连通性检测**：
+  - [web/store.go](web/store.go) 默认取消受限标记（`Restricted: false`），并屏蔽上游已失效的黄豆与黄果旧版，对外开放 **9 个活跃站源**开箱即用。
+  - **红果 V5 签名与抗脆弱取流**：接入纯 Go `hgsign` V5 签名、`ttEncrypt` 匿名设备注册、`fallback_api` / 官方 `fplay` 兜底通道、组合矩阵、全局节流、限流换身份冷却与 10 分钟媒体短缓存，解决红果上游升级导致的取流空响应问题。
+  - **黄果 AI 公开接口与镜像自动发现**：切至 `X-HG-Public-JSON: 1` 公开 JSON 接口，支持从发布页与脚本自动发现可用镜像、健康校验与 24h 本地缓存，并对证书过期 CDN 域名自动降级。
+  - **黄果视频、剧果与通用网络层加固**：黄果视频迁至 `huangguoai.world` 并加入 IPv4 优先轮换拨号与防推荐位串剧过滤；修复剧果限流后计时、代理失败直连回退与媒体流瞬时 EOF 重试；同时修复青空、野果、韩小圈等站源分页与解析问题。
+  - 在「设置 › 站源」新增「检测全部站源」功能（`POST /api/sources/check`），可并发探测所有活跃站源的可用性与响应耗时。
+- **免服务器 GitHub 自动更新检测**：
+  - 启动时及「关于 › 检查更新」默认直接读取本仓库 `main` 分支的 `VERSION` 文件（优先国内镜像，自动回退 GitHub Raw 与 jsDelivr），检测到新版本后弹窗提示并直达仓库页面，无需自建更新中转服务。
 - **解决“只有声音没有画面”（HEVC / ByteVC1）与转码并发控制**：
   - 针对部分站源（如红果等）下发浏览器不支持原生解码的 HEVC / `bytevc1` 视频流导致“有声无画”的情况，服务端补充视频编码与时长探测，结合 `bin/ffmpeg.exe` 提供可拖动（Seekable）的 H.264 实时转码输出，并对同一流重连/拖动自动终止旧转码进程且限制最大并发转码槽位（上限 2 路）；前端播放器检测 `videoWidth === 0` 时也会自动回退至兼容转码流。
 - **内置 `hls.min.js`、同剧线路记忆与预加载一致性**：
@@ -40,7 +42,7 @@
 ## 核心特性
 
 - **轻量跨平台部署**：Go 服务端采用 `CGO_ENABLED=0` 静态编译，前端静态资源与图标通过 `embed` 内嵌进二进制文件，支持 Windows、Linux（x86_64 / ARM64）、macOS（Apple Silicon / Intel）部署运行（Windows 仓库版本附带 `bin/` FFmpeg 以完整支持 HEVC 实时转码）。
-- **全站源聚合与独立开关**：内置 11 个短剧 / 影视 / 番剧站源，默认全部放开，支持管理员在「设置 › 站源」逐个启用或停用，支持输入联想搜索与多季剧集聚合检索。
+- **多站源聚合与独立开关**：对外开放 9 个活跃短剧 / 影视 / 番剧站源（已屏蔽失效的黄豆与黄果旧版），默认全部放开，支持管理员在「设置 › 站源」逐个启用或停用，支持输入联想搜索与多季剧集聚合检索。
 - **纯 Go 实时解密与无缝连播**：
   - 内置 ISO/IEC 23001-7 `cenc-aes-ctr` MP4 HTTP Range 实时流解密，以及 HLS 播放列表同源重写与伪装 `.ts` 分片头剥离。
   - 双 `<video>` 后台静音预缓冲管线 + 服务端 `moov` 索引与首段明文内存预热，自动连播与切下一集秒开起播。
@@ -62,13 +64,12 @@
 | 韩小圈 | 韩剧、韩国电影、综艺、动漫，多线路切换 | 在线搜索 |
 | 鬼片 | 恐怖片、电视剧、动漫，多线路切换 | 匹配站点 RSS 最新条目 |
 | 青空 | 番剧、剧场动画、特摄 | 在线搜索 |
-| 黄豆 | 精选短剧、榜单 | 本机目录缓存检索 |
 | 剧果 | 热门、最新、分类短剧 | 在线搜索 |
 | 野果 | 分类短剧 | 在线搜索 |
 | 帝果 | 分类视频 | 在线搜索 |
-| 黄果视频 / 黄果 AI / 黄果旧版 | 视频剧集、AI 短剧与旧版剧库 | 黄果 AI 在线搜索，其余检索本机缓存 |
+| 黄果视频 / 黄果 AI | 视频剧集、AI 短剧（支持镜像自动发现） | 黄果 AI 在线搜索，黄果视频检索本机缓存 |
 
-> 站源可用性、清晰度与区域限制取决于源站及部署主机网络；应用不解除源站 VIP 或其他授权限制。
+> 上游已失效的「黄豆」与「黄果旧版」已在 Web 端默认屏蔽；站源可用性、清晰度与区域限制取决于源站及部署主机网络，应用不解除源站 VIP 或其他授权限制。
 
 ---
 
@@ -98,7 +99,7 @@
 Linux / macOS 用户可通过 Go 1.24.1+ 工具链直接编译启动（如需 HEVC 转码支持，建议宿主机同时安装 `ffmpeg` / `ffprobe` 并加入 `PATH`）：
 
 ```bash
-CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.appVersion=1.0.13+113" -o ./zhenguojian-web ./web
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.appVersion=1.0.14+114" -o ./zhenguojian-web ./web
 chmod +x ./zhenguojian-web
 ./zhenguojian-web -open=false
 ```
@@ -136,6 +137,18 @@ python scripts/build.py
 python scripts/build.py --os all
 ```
 
+### 提交时自动升级版本号（Git Hook）
+
+本仓库内置 `.githooks/pre-commit` 与 `scripts/bump_version.py`：当 `git commit` 暂存区包含 `core/`、`web/`、`go.mod` 等代码改动且未手动修改 `VERSION` 时，会自动将版本号 `+1`（如 `1.0.14+114` → `1.0.15+115`），同步更新 `VERSION`、`web/main.go`、构建脚本并重新编译 `zhenguojian-web.exe` 一并纳入提交（纯文档改动会自动跳过）。
+
+首次克隆后可通过以下命令启用：
+
+```bash
+git config core.hooksPath .githooks
+```
+
+如需临时跳过单次自动升级，可执行 `SKIP_VERSION_BUMP=1 git commit ...` 或 `git commit --no-verify ...`。
+
 ### 代码检查与测试
 
 ```bash
@@ -157,8 +170,11 @@ ZhenGuoJian-Web/
 │   └── ui/                # 内嵌响应式前端（HTML / CSS / 原生 JS 模块 / PWA Manifest & Service Worker）
 │       └── vendor/        # 内嵌第三方运行时（hls.min.js v1.5.15）
 ├── bin/                   # Windows 预置 FFmpeg / FFprobe 运行时及依赖 DLL
+├── .githooks/
+│   └── pre-commit         # Git 提交前钩子（代码变更时自动递增版本号并同步重编 exe）
 ├── scripts/
-│   └── build.py           # 跨平台静态单文件构建脚本
+│   ├── build.py           # 跨平台静态单文件构建脚本
+│   └── bump_version.py    # 版本号同步递增与自动重编辅助脚本
 ├── zhenguojian-web.exe    # Windows 预编译可执行文件
 ├── 一键启动.bat           # Windows 一键启动脚本（无 exe 时自动编译）
 ├── 后台启动.bat           # Windows 后台静默启动脚本

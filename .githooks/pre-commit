@@ -1,0 +1,14 @@
+#!/bin/sh
+# 代码变更提交前自动递增版本号（VERSION / web/main.go / 构建脚本）并同步重编 zhenguojian-web.exe。
+# 临时跳过方式：SKIP_VERSION_BUMP=1 git commit ... 或 git commit --no-verify ...
+
+if python --version >/dev/null 2>&1; then
+  exec python scripts/bump_version.py --pre-commit
+elif python3 --version >/dev/null 2>&1; then
+  exec python3 scripts/bump_version.py --pre-commit
+elif py -3 --version >/dev/null 2>&1; then
+  exec py -3 scripts/bump_version.py --pre-commit
+else
+  echo "[version-bump] 未检测到可用 Python，跳过自动升级版本号。" >&2
+  exit 0
+fi
