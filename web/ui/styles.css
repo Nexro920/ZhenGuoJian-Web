@@ -1757,21 +1757,6 @@ html[data-layout="phone"] .modal-footer {
   flex: 0 0 68px;
 }
 
-.p-eps-btn,
-.p-side-close {
-  display: none;
-}
-
-.player-shell.wide-mode .p-eps-btn,
-.player-shell.is-fullscreen .p-eps-btn,
-.player-shell.mobile-eps-open .p-side-close {
-  display: inline-flex;
-}
-
-.player-shell.is-fullscreen .p-wide-btn {
-  display: none;
-}
-
 .p-btn {
   padding: 6px 10px;
   border-radius: 8px;
@@ -1793,6 +1778,19 @@ html[data-layout="phone"] .modal-footer {
 .p-btn.active {
   background: var(--accent);
   color: var(--on-accent);
+}
+
+.p-eps-btn {
+  display: none;
+}
+
+.player-shell.wide-mode .p-eps-btn,
+.player-shell.is-fullscreen .p-eps-btn {
+  display: inline-flex;
+}
+
+.player-shell.is-fullscreen .p-wide-btn {
+  display: none;
 }
 
 .player-side-panel {

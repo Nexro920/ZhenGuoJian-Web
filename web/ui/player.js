@@ -1980,7 +1980,7 @@
                 <span>选集列表 (${this.episodes.length})</span>
                 <div style="display:flex;align-items:center;gap:8px;">
                   <span style="font-size:12px;color:var(--text-muted);">${esc(this.drama.source)}</span>
-                  <button class="p-btn p-side-close" data-act="close-episodes" title="关闭选集">✕</button>
+                  <button class="p-btn p-side-close" data-act="close-episodes" title="收起选集">✕</button>
                 </div>
               </div>
               <div class="player-side-eps"></div>
@@ -2609,11 +2609,22 @@
           }
           break;
         case "episodes":
-          this.mobileEpsOpen = !this.mobileEpsOpen;
+          if (this._isDockedSideLayout() && !this.wideMode) {
+            this.wideMode = true;
+            this.mobileEpsOpen = false;
+            if (this.shell) this.shell.classList.add("wide-mode");
+          } else {
+            this.mobileEpsOpen = !this.mobileEpsOpen;
+          }
           this._syncUI();
           break;
         case "close-episodes":
-          this.mobileEpsOpen = false;
+          if (this.mobileEpsOpen) {
+            this.mobileEpsOpen = false;
+          } else if (this._isDockedSideLayout() && !this.wideMode) {
+            this.wideMode = true;
+            if (this.shell) this.shell.classList.add("wide-mode");
+          }
           this._syncUI();
           break;
         case "route":
@@ -2635,6 +2646,9 @@
           break;
         case "wide":
           this.wideMode = !this.wideMode;
+          if (!this.wideMode) {
+            this.mobileEpsOpen = false;
+          }
           this.shell.classList.toggle("wide-mode", this.wideMode);
           this._syncUI();
           break;
@@ -2751,6 +2765,17 @@
       }
     }
 
+    _isDockedSideLayout() {
+      const layout = document.documentElement.getAttribute("data-layout") || "";
+      if (layout === "phone") return false;
+      if (this._isFullscreen()) return false;
+      const w = window.innerWidth || 0;
+      const h = window.innerHeight || 0;
+      if (w > 0 && w <= 900) return false;
+      if (h > 0 && h <= 540 && w > h) return false;
+      return true;
+    }
+
     _syncPlayButton() {
       if (!this.shell || !this.video) return;
       const btn = this.shell.querySelector('[data-act="play"]');
@@ -2799,6 +2824,7 @@
 
       const wideBtn = this.shell.querySelector(".p-wide-btn");
       wideBtn.classList.toggle("active", this.wideMode);
+      wideBtn.title = this.wideMode ? "展开选集列表" : "宽屏模式（收起选集）";
 
       const speedSel = this.shell.querySelector(".p-speed-sel");
       speedSel.value = String(this.speed);

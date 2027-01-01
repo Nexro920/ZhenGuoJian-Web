@@ -853,11 +853,13 @@
   const CoverHydrator = (function () {
     const MAX_CONCURRENT = 4;
     const MAX_CACHE = 600;
-    const FAIL_COOLDOWN_MS = 15000;
+    const FAIL_COOLDOWN_MS = 8000;
+    const AUTO_RETRY_DELAY_MS = 3500;
 
     const resolvedMap = new Map();
     const inflightMap = new Map();
     const failedAtMap = new Map();
+    const autoRetryMap = new Map();
     const pendingQueue = [];
     const queuedKeys = new Set();
 
@@ -938,10 +940,11 @@
       const d = dramaLookup(dramaId);
       if (!d || !d.id || !d.source) return null;
       try {
-        const fresh = await ZGJApi.rpc("metadata", {
+        const res = await ZGJApi.rpc("metadata", {
           drama: d,
           session: `cover-meta-${dramaId}`
         });
+        const fresh = res && res.drama && typeof res.drama === "object" ? res.drama : res;
         if (fresh && fresh.cover) {
           const merged = mergeDrama(d, fresh);
           if (typeof dramaUpdater === "function") {
@@ -1026,8 +1029,22 @@
         }
       }
       failedAtMap.delete(key);
+      autoRetryMap.delete(key);
       applyToDOM(key, finalUrl);
       return finalUrl;
+    }
+
+    function isKeyMountedInDOM(key) {
+      if (!key || typeof document === "undefined") return false;
+      const imgs = document.querySelectorAll("img[data-cover-url]");
+      for (let i = 0; i < imgs.length; i++) {
+        if (imgs[i].getAttribute("data-cover-url") === key) return true;
+      }
+      const bgs = document.querySelectorAll("[data-cover-bg]");
+      for (let i = 0; i < bgs.length; i++) {
+        if (bgs[i].getAttribute("data-cover-bg") === key) return true;
+      }
+      return false;
     }
 
     function hydrateKey(key, dramaId, forceReload) {
@@ -1048,6 +1065,16 @@
         .catch(() => {
           failedAtMap.set(key, Date.now());
           applyToDOM(key, PLACEHOLDER_COVER_URL);
+          const attempts = autoRetryMap.get(key) || 0;
+          if (attempts < 1) {
+            autoRetryMap.set(key, attempts + 1);
+            setTimeout(() => {
+              if (!disableImages && !resolvedMap.has(key) && isKeyMountedInDOM(key)) {
+                failedAtMap.delete(key);
+                enqueue(key, dramaId || "", false, true);
+              }
+            }, AUTO_RETRY_DELAY_MS);
+          }
           return PLACEHOLDER_COVER_URL;
         })
         .finally(() => {
@@ -1186,7 +1213,12 @@
         if (!key) return;
         resolvedMap.delete(key);
         failedAtMap.delete(key);
+        autoRetryMap.delete(key);
         enqueue(key, dramaId || "", true, true);
+      },
+      clearFailures() {
+        failedAtMap.clear();
+        autoRetryMap.clear();
       },
       isDisabled() {
         return disableImages;

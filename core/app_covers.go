@@ -55,7 +55,7 @@ func newNativeCoverCache(directory string, downloader *Downloader) *nativeCoverC
 		directory: filepath.Join(directory, "covers-v1"), downloader: downloader,
 		entries: map[string]nativeCoverEntry{}, pending: map[string]*nativeCoverCall{},
 		slots: make(chan struct{}, 4), limit: nativeCoverCacheBytes,
-		repairSlots: make(chan struct{}, 1), repairs: map[string]*nativeCoverRepair{},
+		repairSlots: make(chan struct{}, 4), repairs: map[string]*nativeCoverRepair{},
 	}
 	files, _ := os.ReadDir(cache.directory)
 	for _, file := range files {
@@ -85,6 +85,9 @@ func newNativeCoverCache(directory string, downloader *Downloader) *nativeCoverC
 }
 
 func nativeCoverReferer(downloader *Downloader, source, address string) string {
+	if source == sourceHuangguoAI {
+		return "https://huangguoai.com/"
+	}
 	if source == sourceCloudFront {
 		if parsed, err := url.Parse(address); err == nil && (strings.HasSuffix(strings.ToLower(parsed.Hostname()), ".zdmhyg.cn") || strings.EqualFold(parsed.Hostname(), "pic.tuafjz.cn")) {
 			return downloader.providerBaseURL(sourceHuangguoAI) + "/"
@@ -107,6 +110,38 @@ func nativeCoverReferer(downloader *Downloader, source, address string) string {
 
 func validNativeCoverURL(address *url.URL) bool {
 	return address != nil && (address.Scheme == "https" || address.Scheme == "http") && address.Hostname() != "" && address.User == nil
+}
+
+func (cache *nativeCoverCache) cachedFile(drama nativeDrama) (string, bool) {
+	drama.Cover = repairLegacyCoverURL(drama)
+	address, err := url.Parse(drama.Cover)
+	if err != nil || !validNativeCoverURL(address) {
+		return "", false
+	}
+	source := canonicalProviderSource(drama.Source)
+	if source == "" {
+		source = sourceFromDramaID(drama.ID)
+	}
+	referer := nativeCoverReferer(cache.downloader, source, drama.Cover)
+	digest := sha256.Sum256([]byte(source + "\x00" + drama.Cover + "\x00" + referer))
+	key := hex.EncodeToString(digest[:])
+	path := filepath.Join(cache.directory, key+".img")
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	if entry, found := cache.entries[key]; found {
+		if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() && info.Size() == entry.size {
+			age := time.Since(entry.updatedAt)
+			if age >= 0 && age < nativeCoverTTL {
+				entry.usedAt = time.Now()
+				cache.entries[key] = entry
+				return path, true
+			}
+		} else {
+			delete(cache.entries, key)
+			cache.size -= entry.size
+		}
+	}
+	return "", false
 }
 
 func (cache *nativeCoverCache) loadAddress(ctx context.Context, drama nativeDrama, force bool) (string, error) {

@@ -468,8 +468,11 @@
             this.hongguoReady = true;
             this._closeModal();
             toast("红果设备初始化完成");
+            CoverHydrator.clearFailures();
             if (this.state.source === "hongguo") {
               this._reloadExplore(true);
+            } else {
+              CoverHydrator.scan(document);
             }
           } else {
             renderRegistering("未能完成红果设备注册，请检查网络连接");

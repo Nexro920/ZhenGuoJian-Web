@@ -12,7 +12,7 @@ def read_version(root: Path) -> str:
         value = version_file.read_text(encoding='utf-8').strip()
         if value:
             return value
-    return '1.0.15+115'
+    return '1.0.16+116'
 
 
 def host_goos() -> str:

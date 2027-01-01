@@ -21,7 +21,7 @@ import (
 	"time"
 )
 
-var appVersion = "1.0.15+115"
+var appVersion = "1.0.16+116"
 
 type lanInterfaceInfo struct {
 	Name    string `json:"name"`

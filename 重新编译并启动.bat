@@ -19,7 +19,7 @@ if "%GO_BIN%"=="" (
     exit /b 1
 )
 
-set "APP_VER=1.0.15+115"
+set "APP_VER=1.0.16+116"
 if exist "%~dp0VERSION" set /p APP_VER=<"%~dp0VERSION"
 
 echo 正在编译真果鉴网页版 (%APP_VER%)...

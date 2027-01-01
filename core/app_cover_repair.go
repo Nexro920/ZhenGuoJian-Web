@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -18,12 +20,62 @@ type nativeCoverRepair struct {
 	retryAt time.Time
 }
 
+func coverNeedsPreemptiveRepair(source, rawURL string, now time.Time) bool {
+	rawURL = strings.TrimSpace(rawURL)
+	if rawURL == "" {
+		return true
+	}
+	parsed, err := url.Parse(rawURL)
+	if err != nil || !validNativeCoverURL(parsed) {
+		return true
+	}
+	host := strings.ToLower(strings.TrimSpace(parsed.Hostname()))
+	if host == "pic.drleao.cn" {
+		return true
+	}
+	q := parsed.Query()
+	if authKey := strings.TrimSpace(q.Get("auth_key")); authKey != "" {
+		prefix, _, _ := strings.Cut(authKey, "-")
+		if ts, parseErr := strconv.ParseInt(prefix, 10, 64); parseErr == nil && ts > 1_000_000_000 && ts <= now.Unix()+30 {
+			return true
+		}
+	}
+	if expires := strings.TrimSpace(q.Get("x-expires")); expires != "" {
+		if ts, parseErr := strconv.ParseInt(expires, 10, 64); parseErr == nil && ts > 1_000_000_000 && ts <= now.Unix()+30 {
+			return true
+		}
+	}
+	_ = source
+	return false
+}
+
 func (cache *nativeCoverCache) load(ctx context.Context, drama nativeDrama, force bool) (string, error) {
 	cache.mu.Lock()
 	if repair := cache.repairs[drama.ID]; repair != nil && repair.address != "" {
 		drama.Cover = repair.address
 	}
 	cache.mu.Unlock()
+	if !force {
+		if cachedPath, ok := cache.cachedFile(drama); ok {
+			return cachedPath, nil
+		}
+	}
+	source := canonicalProviderSource(drama.Source)
+	if source == "" {
+		source = sourceFromDramaID(drama.ID)
+	}
+	if coverNeedsPreemptiveRepair(source, drama.Cover, time.Now()) {
+		if address, repairErr := cache.repair(ctx, drama, force); repairErr == nil && address != "" {
+			repaired := drama
+			repaired.Cover = address
+			if path, err := cache.loadAddress(ctx, repaired, force); err == nil {
+				return path, nil
+			}
+		}
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+	}
 	path, err := cache.loadAddress(ctx, drama, force)
 	if err == nil || ctx.Err() != nil {
 		return path, err
