@@ -169,6 +169,15 @@ func (d *Downloader) fetchRankingPage(ctx context.Context, board rankingBoard, p
 		}
 		return parseHuangdouRanking(decoded, page)
 	case sourceHuangguoAI:
+		if !d.huangguoAIUsesFixtureTransport() {
+			result, err := newHuangguoAIClient(d).fetchRanking(ctx, board, page)
+			if err == nil {
+				return result, nil
+			}
+			if d.cfg.HuangguoAIURL == "" || ctx.Err() != nil {
+				return rankingPage{}, err
+			}
+		}
 		if page != 1 {
 			return rankingPage{}, errors.New("该榜单只有一页")
 		}

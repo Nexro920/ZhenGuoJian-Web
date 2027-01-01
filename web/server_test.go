@@ -47,16 +47,22 @@ func TestBuildH264TranscodeArgs(t *testing.T) {
 
 func TestAvailableSourceSites(t *testing.T) {
 	sites := availableSourceSites()
-	if len(sites) != 11 {
-		t.Fatalf("expected 11 built-in sources, got %d", len(sites))
+	if len(sites) != 9 {
+		t.Fatalf("expected 9 active built-in sources, got %d", len(sites))
 	}
 	for _, s := range sites {
 		if s.ID == "" || s.Name == "" {
 			t.Fatalf("invalid source entry: %+v", s)
 		}
+		if s.ID == "huangdou" || s.ID == "cloudfront" || s.ID == "languo" {
+			t.Fatalf("source %q should not be available", s.ID)
+		}
 		if s.Restricted {
 			t.Fatalf("expected source %q not to be marked restricted", s.ID)
 		}
+	}
+	if isAvailableSourceID("huangdou") || isAvailableSourceID("cloudfront") || isAvailableSourceID("languo") {
+		t.Fatalf("blocked or removed sources must not be available")
 	}
 }
 
@@ -213,8 +219,18 @@ func TestHandleSourcesCheckAndVendorHLS(t *testing.T) {
 	if err := json.Unmarshal(allRec.Body.Bytes(), &payload); err != nil {
 		t.Fatalf("decode all response: %v", err)
 	}
-	if len(payload.Results) != 11 {
-		t.Fatalf("expected 11 source check results, got %d", len(payload.Results))
+	if len(payload.Results) != 9 {
+		t.Fatalf("expected 9 source check results, got %d", len(payload.Results))
+	}
+
+	// Blocked source check
+	for _, blocked := range []string{"huangdou", "cloudfront"} {
+		blockedReq := httptest.NewRequest(http.MethodPost, "/api/sources/check", strings.NewReader(`{"source":"`+blocked+`"}`))
+		blockedRec := httptest.NewRecorder()
+		handler.ServeHTTP(blockedRec, blockedReq)
+		if blockedRec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 on blocked source %q, got %d", blocked, blockedRec.Code)
+		}
 	}
 
 	// Unknown source check

@@ -143,17 +143,16 @@ func (client *huangjuAPIClient) request(ctx context.Context, method, route strin
 	if err != nil || !isProviderHTTPMediaURL(client.base) || base.User != nil || base.RawQuery != "" || base.Fragment != "" {
 		return huangjuAPIResponse{}, errors.New("剧果接口地址无效")
 	}
-	timeout := 15 * time.Second
+	timeout := 25 * time.Second
 	if background, _ := ctx.Value(backgroundCatalogKey{}).(bool); background {
-		timeout = 8 * time.Second
+		timeout = 25 * time.Second
 	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
+	parent := ctx
 	address := client.base + route
 	if len(query) > 0 {
 		address += "?" + query.Encode()
 	}
-	request, err := http.NewRequestWithContext(ctx, method, address, bytes.NewReader(body))
+	request, err := http.NewRequestWithContext(parent, method, address, bytes.NewReader(body))
 	if err != nil {
 		return huangjuAPIResponse{}, errors.New("无法创建剧果请求")
 	}
@@ -170,12 +169,16 @@ func (client *huangjuAPIClient) request(ctx context.Context, method, route strin
 	}
 	d := client.downloader
 	if d.limiter != nil {
-		release, err := d.limiter.acquire(ctx, request)
+		release, err := d.limiter.acquire(parent, request)
 		if err != nil {
 			return huangjuAPIResponse{}, err
 		}
 		defer release()
 	}
+	// 超时从拿到发送许可后开始计时，避免限流排队耗尽请求超时窗口。
+	ctx, cancel := context.WithTimeout(parent, timeout)
+	defer func() { cancel() }()
+	request = request.WithContext(ctx)
 	transport := *d.client
 	transport.Jar = nil
 	previousRedirect := transport.CheckRedirect
@@ -189,6 +192,26 @@ func (client *huangjuAPIClient) request(ctx context.Context, method, route strin
 		return nil
 	}
 	response, err := transport.Do(request)
+	if err != nil && ctx.Err() == nil && d.proxyRouter != nil {
+		if proxy, proxyErr := d.proxyRouter.proxy(request); proxyErr == nil && proxy != nil {
+			response, err = transport.Do(request.Clone(context.WithValue(ctx, forceDirectKey{}, true)))
+		}
+	}
+	if err != nil && parent.Err() == nil {
+		entered := time.Now()
+		retried, retryErr, retryCancel := huangjuRetryTransient(parent, timeout, transport, request, err, cancel)
+		if retried == nil && retryCancel == nil {
+			return huangjuAPIResponse{}, errors.New("剧果连接失败：已取消")
+		}
+		response, err, cancel = retried, retryErr, retryCancel
+		if err == nil && d.limiter != nil {
+			d.limiter.mu.Lock()
+			if gate := d.limiter.gates[sourceHuangju]; gate != nil && gate.lastStart.Before(entered) {
+				gate.lastStart = entered
+			}
+			d.limiter.mu.Unlock()
+		}
+	}
 	if err != nil {
 		return huangjuAPIResponse{}, fmt.Errorf("剧果连接失败：%w", publicError(err))
 	}
@@ -218,6 +241,30 @@ func (client *huangjuAPIClient) request(ctx context.Context, method, route strin
 		return huangjuAPIResponse{}, errors.New("剧果返回的数据格式无效")
 	}
 	return huangjuAPIResponse{value: decoded, headers: response.Header.Clone()}, nil
+}
+
+func huangjuRetryTransient(parent context.Context, timeout time.Duration, transport http.Client, request *http.Request, lastErr error, cancel context.CancelFunc) (*http.Response, error, context.CancelFunc) {
+	cancel()
+	err := lastErr
+	for retry := 0; retry < 2; retry++ {
+		select {
+		case <-parent.Done():
+			return nil, parent.Err(), nil
+		case <-time.After(time.Duration(retry+1) * time.Second):
+		}
+		attemptCtx, attemptCancel := context.WithTimeout(parent, timeout)
+		response, attemptErr := transport.Do(request.Clone(attemptCtx))
+		if attemptErr == nil {
+			return response, nil, attemptCancel
+		}
+		err = attemptErr
+		if parent.Err() != nil {
+			attemptCancel()
+			return nil, parent.Err(), nil
+		}
+		attemptCancel()
+	}
+	return nil, err, func() {}
 }
 
 func huangjuPayload(value any) any {

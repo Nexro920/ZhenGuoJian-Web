@@ -46,6 +46,19 @@ func catalogResponseBlockReason(response *http.Response, body []byte) string {
 	return reason
 }
 
+type catalogHTTPStatusError struct {
+	host   string
+	status int
+	reason string
+}
+
+func (err *catalogHTTPStatusError) Error() string {
+	if err.reason != "" {
+		return fmt.Sprintf("%s HTTP %d：%s", err.host, err.status, err.reason)
+	}
+	return fmt.Sprintf("%s HTTP %d", err.host, err.status)
+}
+
 func (d *Downloader) catalogResponseError(request *http.Request, response *http.Response, body []byte) error {
 	reason := catalogResponseBlockReason(response, body)
 	if d.limiter != nil && reason != "" && response.StatusCode >= 200 && response.StatusCode < 300 {
@@ -71,9 +84,9 @@ func (d *Downloader) catalogResponseError(request *http.Request, response *http.
 		d.limiter.mu.Unlock()
 	}
 	if reason != "" {
-		return fmt.Errorf("%s HTTP %d：%s", host, response.StatusCode, reason)
+		return &catalogHTTPStatusError{host: host, status: response.StatusCode, reason: reason}
 	}
-	return fmt.Errorf("%s HTTP %d", host, response.StatusCode)
+	return &catalogHTTPStatusError{host: host, status: response.StatusCode}
 }
 
 type requestLimiter struct {
@@ -241,21 +254,45 @@ func (d *Downloader) doCatalogRequestWithTimeout(request *http.Request, timeout 
 func (d *Downloader) doPreparedCatalogRequest(request *http.Request, timeout time.Duration, prepare func(*http.Request)) (*http.Response, error) {
 	if background, _ := request.Context().Value(backgroundCatalogKey{}).(bool); background && (timeout <= 0 || timeout > 8*time.Second) {
 		timeout = 8 * time.Second
+		host := strings.ToLower(request.URL.Hostname())
+		if strings.HasSuffix(host, "huangguoai.fit") || strings.HasSuffix(host, "huangguoai.world") ||
+			host == "api.huangju.net" || host == "huangju.net" {
+			timeout = 45 * time.Second
+		}
 	}
-	release, err := d.limiter.acquire(request.Context(), request)
+	base := request.Context()
+	release, err := d.limiter.acquire(base, request)
 	if err != nil {
 		return nil, err
 	}
 	cancel := func() {}
+	requestCtx := base
 	if timeout > 0 {
-		var ctx context.Context
-		ctx, cancel = context.WithTimeout(request.Context(), timeout)
-		request = request.WithContext(ctx)
+		requestCtx, cancel = context.WithTimeout(base, timeout)
 	}
+	request = request.WithContext(requestCtx)
 	if prepare != nil {
 		prepare(request)
 	}
 	response, err := d.client.Do(request)
+	if err != nil && base.Err() == nil && d.proxyRouter != nil && (request.Body == nil || request.GetBody != nil) {
+		if proxy, proxyErr := d.proxyRouter.proxy(request); proxyErr == nil && proxy != nil {
+			cancel()
+			directCtx := context.WithValue(base, forceDirectKey{}, true)
+			if timeout > 0 {
+				var directCancel context.CancelFunc
+				directCtx, directCancel = context.WithTimeout(directCtx, timeout)
+				cancel = directCancel
+			}
+			directReq := request.Clone(directCtx)
+			if request.GetBody != nil {
+				if freshBody, bodyErr := request.GetBody(); bodyErr == nil {
+					directReq.Body = freshBody
+				}
+			}
+			response, err = d.client.Do(directReq)
+		}
+	}
 	if err != nil {
 		cancel()
 		release()

@@ -9,7 +9,7 @@
 - **`core/`（站源与核心引擎，单包 `duanjuapp/native/core`）**
   - `app_runtime.go`：统一 JSON 分派入口 `NativeRequest(json) -> json`，管理单例 `nativeState.engine`。
   - `web_bridge.go`：向 `web/` 暴露的进程内桥接函数（`LoadCoverFile`、`PrepareHEICCover`、`ExtractHEICWebFrame`、`CompletedDownloadFile`、`LocalEpisodeFile`、`ShutdownEngine`）。
-  - `provider_*.go`：11 个内置站源的请求、签名、目录解析与取流（含 `provider_huangguo_edge.go` 实现 `dx150-edge-v1` 边缘协议会话加解密；**Go `regexp` 基于 RE2，不支持 `(?=...)` 等前瞻语法**，多线路截断须用显式字符串定位）。
+  - `provider_*.go`：11 个内置站源的请求、签名、目录解析与取流（含 `core/hgsign` 红果 V5 签名与 `ttEncrypt` 匿名注册、`provider_huangguo_ai.go` 公开 JSON 与镜像自动发现、`network_dial.go` IPv4 优先拨号；**Go `regexp` 基于 RE2，不支持 `(?=...)` 等前瞻语法**，多线路截断须用显式字符串定位）。
   - `app_stream.go` / `app_downloads.go`：核心内部回环流代理与分集下载调度。
   - 新增站源需同步接入：`provider_huangguo.go`、`provider_media.go`、`app_categories.go`、`app_cover_metadata.go`、`app_runtime.go` 及 `web/store.go`（`allKnownSources`）。
 - **`web/`（HTTP 服务端、实时解密重封装与多用户存储，`package main`）**
@@ -17,7 +17,7 @@
   - `server.go` / `server_test.go`：HTTP 路由（`/api/*` 与内嵌静态资源）、流会话管理、站源并发连通性探测（`POST /api/sources/check`、`handleSourcesCheck`）、预加载缓存、可拖动 H.264 实时转码（`serveH264Transcode` + `beginTranscodeSession` 同令牌进程抢占与 `transcodeSlots` 上限 2 路并发控制）、静态资源热覆盖（`-ui-dir`）及服务端单元测试。
   - `cenc.go` / `hls_mux.go` / `converter.go`：纯 Go ISO/IEC 23001-7 `cenc-aes-ctr` MP4 HTTP Range 实时流解密（含 `moov` 预热与首段明文缓存）、HLS 同源重写与伪装 `.ts` 头剥离、离线下载转封装标准 MP4，以及 `findFFmpegBinary()`（优先查找同级 `bin/ffmpeg.exe`，再回退系统 `PATH`）。
   - `heic_cover.go`：HEIC 封面纯 Go HEVC 帧提取、单帧 MP4 封装与可选宿主机 FFmpeg 转码缓存。
-  - `store.go`：多用户权限、密码校验、追剧/历史记录按用户分文件存储（`users/<id>/*.json`）；`allKnownSources` 默认全部 11 个站源 `Restricted: false`；备份格式（`schema: 1`）与移动端客户端严格互通，修改字段须保持向后兼容。
+  - `store.go`：多用户权限、密码校验、追剧/历史记录按用户分文件存储（`users/<id>/*.json`）；`allKnownSources` 默认全部站源 `Restricted: false`，并通过 `blockedSourceIDs` 屏蔽 `huangdou` 与 `cloudfront`（对外开放 9 个活跃站源）；备份格式（`schema: 1`）与移动端客户端严格互通，修改字段须保持向后兼容。
 - **`web/ui/`（内嵌响应式 PWA 前端，通过 `embed` 打包）**
   - `api.js`（接口封装与令牌管理）、`vendor/hls.min.js`（内嵌本地 HLS 运行时，优先同源加载）、`player.js`（双 `<video>` 预缓冲与 `videoWidth > 0` 有效画面门控、同剧可用线路记忆、`hls.js`、编码探测与 `videoWidth === 0` 自动切换 H.264 转码流、弹幕与移动端触控手势）、`app.js`（手机/平板/电脑/电视自适应视图状态机，探索/搜索分页通过 `_updateGridPaginationDOM` 增量追加卡片并保持滚动位置，设置页含站源并发检测）、`styles.css`。开发时可用 `-ui-dir web/ui` 免重编调试；直接修改后须重编根目录 `zhenguojian-web.exe` 才能在嵌入式发布版中生效。
 
@@ -35,7 +35,7 @@
 
 ## 3. 构建与校验方式
 
-- **默认配置与运行时**：`core/app_build.go` 默认 `buildAllSources = "true"`，`web/store.go` 将所有 11 个内置站源设为 `Restricted: false`；Windows 开箱版本依赖根目录预编译的 `zhenguojian-web.exe`、一键脚本（`一键启动.bat` / `后台启动.bat` / `停止服务.bat` / `重新编译并启动.bat`）及 `bin/` 下的 FFmpeg 组件。自动化测试与无头验证一律开启 `DISABLE_REMOTE_IMAGES=true`（或 `-disable-images`），不要下载或读取真实站源图片。
+- **默认配置与运行时**：`core/app_build.go` 默认 `buildAllSources = "true"`，`web/store.go` 通过 `blockedSourceIDs` 屏蔽已失效的 `huangdou` 与 `cloudfront`，对外开放其余 9 个活跃站源；Windows 开箱版本依赖根目录预编译的 `zhenguojian-web.exe`、一键脚本（`一键启动.bat` / `后台启动.bat` / `停止服务.bat` / `重新编译并启动.bat`）及 `bin/` 下的 FFmpeg 组件。自动化测试与无头验证一律开启 `DISABLE_REMOTE_IMAGES=true`（或 `-disable-images`），不要下载或读取真实站源图片。
 - **静态检查与单元测试**：
   ```bash
   gofmt -s -w ./core ./web

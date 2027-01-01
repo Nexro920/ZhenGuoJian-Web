@@ -15,7 +15,6 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -184,18 +183,13 @@ func TestNativeCoverRedirectAndBoundedDiskCache(t *testing.T) {
 func TestNativeCatalogCacheFreshnessPagingAndRefresh(t *testing.T) {
 	var calls atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		target := huangguoEdgeTarget(t, r)
-		if !strings.HasPrefix(target.Path, "/api/videos/category/ai-") {
-			t.Error("test must only request synthetic catalog metadata", target.Path)
+		if r.Method != http.MethodGet || r.URL.Path != "/api/videos" || r.Header.Get("X-HG-Public-JSON") != "1" {
+			t.Error("test must only request synthetic catalog metadata", r.Method, r.URL.Path)
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
-		if target.Path != "/api/videos/category/ai-duanju" {
-			io.WriteString(w, huangguoEdgeReply([]any{}))
-			return
-		}
 		calls.Add(1)
-		page, _ := strconv.Atoi(target.Query().Get("page"))
+		page, _ := strconv.Atoi(r.URL.Query().Get("page"))
 		count := 24
 		if page > 1 {
 			count = 1
@@ -204,7 +198,10 @@ func TestNativeCatalogCacheFreshnessPagingAndRefresh(t *testing.T) {
 		for index := range count {
 			rows = append(rows, map[string]any{"id": strconv.Itoa(page*100 + index), "title": fmt.Sprintf("合成剧集%d", page*100+index), "cover": "https://example.test/synthetic-cover"})
 		}
-		io.WriteString(w, huangguoEdgeReply(rows))
+		io.WriteString(w, huangguoEdgeReply(map[string]any{
+			"items":      rows,
+			"pagination": map[string]any{"page": page, "pages": 2, "total": 25},
+		}))
 	}))
 	defer upstream.Close()
 	directory := t.TempDir()

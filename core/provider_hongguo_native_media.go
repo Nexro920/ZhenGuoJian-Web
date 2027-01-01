@@ -6,46 +6,177 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 )
 
+// resolveHongguoAppMedia 取某集的 App 直链（优先 V5 签名，按组合矩阵与官方兜底通道降级）。
 func (downloader *Downloader) resolveHongguoAppMedia(ctx context.Context, videoID string) (providerMedia, error) {
 	if !hongguoNumericID.MatchString(videoID) {
 		return providerMedia{}, errors.New("红果视频 ID 无效")
 	}
-	payload := map[string]any{
-		"video_id": videoID, "content_type": 1,
-		"biz_param": map[string]any{"need_all_video_definition": true, "video_platform": 3},
+	if cached, hit := hongguoMediaCacheGet(videoID); hit {
+		return cached, nil
 	}
-	result, err := downloader.hongguoAppRequest(ctx, http.MethodPost, "/novel/player/video_model/v1/", nil, payload)
-	if err != nil {
+	model, modelErr := downloader.hongguoPlaybackModel(ctx, videoID)
+	if modelErr == nil {
+		if media, err := downloader.hongguoMediaFromModel(ctx, model); err == nil {
+			hongguoMediaCachePut(videoID, media)
+			return media, nil
+		} else {
+			modelErr = err
+		}
+	}
+	hongguoMediaCacheDrop(videoID)
+	return providerMedia{}, fmt.Errorf("红果取流失败：%w", modelErr)
+}
+
+// hongguoMediaFromModel 从 video_model 选流；缺直链时依次跟随 fallback_api 与官方 fplay 通道。
+func (downloader *Downloader) hongguoMediaFromModel(ctx context.Context, model map[string]any) (providerMedia, error) {
+	if len(model) == 0 {
+		return providerMedia{}, errors.New("红果未返回片源模型")
+	}
+	if media, err := selectHongguoAppMedia(model); err == nil {
+		return media, nil
+	} else if media, ok := downloader.hongguoFallbackMedia(ctx, model); ok {
+		return media, nil
+	} else if media, ok := downloader.hongguoFplayMedia(ctx, model, hongguoModelVideoID(model)); ok {
+		return media, nil
+	} else {
 		return providerMedia{}, err
 	}
-	data := nestedMap(result, "data")
-	model, _ := data["video_model"].(map[string]any)
-	if encoded, ok := data["video_model"].(string); ok && encoded != "" {
-		if decoded, err := decodeHongguoBase64(encoded); err == nil && len(decoded) > 0 {
-			encoded = string(decoded)
-		}
-		decoder := json.NewDecoder(strings.NewReader(encoded))
-		decoder.UseNumber()
-		if err := decoder.Decode(&model); err != nil {
-			return providerMedia{}, errors.New("红果 App 播放信息格式异常")
+}
+
+func hongguoModelVideoID(model map[string]any) string {
+	if value := mapString(model, "video_id", "vid", "videoId"); hongguoNumericID.MatchString(value) {
+		return value
+	}
+	for _, row := range anyList(model["video_list"]) {
+		variant, _ := row.(map[string]any)
+		if value := mapString(variant, "video_id", "vid", "videoId"); hongguoNumericID.MatchString(value) {
+			return value
 		}
 	}
+	return ""
+}
+
+// hongguoSignedPlaybackModel 走旧签名路径取 video_model（保留兜底）。
+func (downloader *Downloader) hongguoSignedPlaybackModel(ctx context.Context, videoID string) (map[string]any, error) {
+	payload := map[string]any{
+		"biz_param": map[string]any{
+			"detail_page_version":       0,
+			"device_level":              3,
+			"disable_digg_stat":         false,
+			"need_all_video_definition": true,
+			"need_mp4_align":            false,
+			"use_os_player":             false,
+			"use_server_dns":            false,
+			"video_platform":            1024,
+		},
+		"mixed_video_id_map": map[string]any{"1004": []string{videoID}},
+	}
+	extra := url.Values{
+		"host_abi":                {"arm64-v8a"},
+		"dragon_device_type":      {"phone"},
+		"pv_player":               {"73532"},
+		"compliance_status":       {"0"},
+		"need_personal_recommend": {"1"},
+		"player_so_load":          {"1"},
+		"is_android_pad_screen":   {"0"},
+	}
+	result, err := downloader.hongguoAppRequest(ctx, http.MethodPost, "/novel/player/multi_video_model/v1/", extra, payload)
+	if err != nil {
+		return nil, err
+	}
+	entry := nestedMap(nestedMap(result, "data"), videoID)
+	model := hongguoVideoModel(entry["video_model"])
 	if len(model) == 0 {
-		if rows := anyList(data["video_list"]); len(rows) > 0 {
-			model = map[string]any{
-				"video_list":     data["video_list"],
-				"video_duration": data["video_duration"],
-				"duration":       data["duration"],
+		return nil, errors.New("红果 App 未返回该集播放信息")
+	}
+	return model, nil
+}
+
+// hongguoVideoModel 把 video_model（可能是 JSON 字符串、Base64 字符串或对象）转成 map。
+func hongguoVideoModel(value any) map[string]any {
+	switch typed := value.(type) {
+	case string:
+		raw := strings.TrimSpace(typed)
+		if raw == "" {
+			return map[string]any{}
+		}
+		if !strings.HasPrefix(raw, "{") {
+			if decoded, err := decodeHongguoBase64(raw); err == nil && len(decoded) > 0 {
+				raw = string(decoded)
 			}
 		}
+		var parsed map[string]any
+		decoder := json.NewDecoder(strings.NewReader(raw))
+		decoder.UseNumber()
+		if decoder.Decode(&parsed) != nil {
+			return map[string]any{}
+		}
+		return parsed
+	case map[string]any:
+		return typed
 	}
-	return selectHongguoAppMedia(model)
+	return map[string]any{}
+}
+
+// hongguoFallbackMedia 跟随 fallback_api 二次取片源（仅允许 fqnovel.com / snssdk.com 防 SSRF）。
+func (downloader *Downloader) hongguoFallbackMedia(ctx context.Context, model map[string]any) (providerMedia, bool) {
+	address := hongguoFallbackAddress(model["fallback_api"])
+	if address == "" {
+		return providerMedia{}, false
+	}
+	parsed, err := url.Parse(address)
+	if err != nil || parsed.Scheme != "https" || (!strings.HasSuffix(parsed.Hostname(), "fqnovel.com") && !strings.HasSuffix(parsed.Hostname(), "snssdk.com")) {
+		return providerMedia{}, false
+	}
+	text, err := downloader.fetchProviderText(ctx, address, hongguoBaseURL+"/")
+	if err != nil {
+		return providerMedia{}, false
+	}
+	var outer map[string]any
+	decoder := json.NewDecoder(strings.NewReader(text))
+	decoder.UseNumber()
+	if decoder.Decode(&outer) != nil {
+		return providerMedia{}, false
+	}
+	info := nestedMap(outer, "video_info", "data")
+	if len(info) == 0 {
+		return providerMedia{}, false
+	}
+	if media, err := selectHongguoAppMedia(info); err == nil {
+		return media, true
+	}
+	return providerMedia{}, false
+}
+
+func hongguoFallbackAddress(value any) string {
+	switch typed := value.(type) {
+	case string:
+		var parsed map[string]any
+		decoder := json.NewDecoder(strings.NewReader(typed))
+		if decoder.Decode(&parsed) == nil {
+			if address, ok := parsed["fallback_api"].(string); ok {
+				return address
+			}
+		}
+		return typed
+	case []any:
+		if len(typed) == 0 {
+			return ""
+		}
+		address, _ := typed[0].(string)
+		return address
+	case map[string]any:
+		address, _ := typed["fallback_api"].(string)
+		return address
+	}
+	return ""
 }
 
 func selectHongguoAppMedia(model map[string]any) (providerMedia, error) {

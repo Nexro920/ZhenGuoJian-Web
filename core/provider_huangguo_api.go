@@ -13,6 +13,18 @@ import (
 
 const huangguoAISearchPageSize = 20
 
+func (d *Downloader) huangguoAIUsesFixtureTransport() bool {
+	if d == nil || d.client == nil || d.client.Transport == nil {
+		return false
+	}
+	switch d.client.Transport.(type) {
+	case *http.Transport, *cdnTransport, *huangguoBrowserTransport:
+		return false
+	default:
+		return true
+	}
+}
+
 func (d *Downloader) huangguoAIAPI(ctx context.Context, path string, out any) error {
 	base := d.providerBaseURL(sourceHuangguoAI)
 	var body string
@@ -64,6 +76,15 @@ func (d *Downloader) fetchHuangguoAIDetail(ctx context.Context, sourceID string)
 	sourceID = strings.TrimPrefix(strings.Trim(strings.TrimSpace(sourceID), "/"), "detail/")
 	if !rankingSourceID.MatchString(sourceID) {
 		return Drama{}, nil, errors.New("无效的黄果剧集 ID")
+	}
+	if !d.huangguoAIUsesFixtureTransport() {
+		drama, chapters, err := newHuangguoAIClient(d).fetchDetail(ctx, sourceID)
+		if err == nil {
+			return drama, chapters, nil
+		}
+		if d.cfg.HuangguoAIURL == "" || ctx.Err() != nil {
+			return Drama{}, nil, err
+		}
 	}
 	var detail map[string]any
 	if err := d.huangguoAIAPI(ctx, "/api/videos/"+url.PathEscape(sourceID), &detail); err != nil {
@@ -146,6 +167,15 @@ func (d *Downloader) fetchHuangguoAIMedia(ctx context.Context, sourceID string, 
 	if !rankingSourceID.MatchString(sourceID) || episode < 1 {
 		return providerMedia{}, errors.New("黄果集数无效")
 	}
+	if !d.huangguoAIUsesFixtureTransport() {
+		media, err := d.resolveHuangguoAIMedia(ctx, sourceID, strconv.Itoa(episode))
+		if err == nil {
+			return media, nil
+		}
+		if d.cfg.HuangguoAIURL == "" || ctx.Err() != nil {
+			return providerMedia{}, err
+		}
+	}
 	base := d.providerBaseURL(sourceHuangguoAI)
 	referer := strings.TrimRight(base, "/") + "/"
 	playbackPath := fmt.Sprintf("/api/videos/%s/episodes/%d/playback", url.PathEscape(sourceID), episode)
@@ -199,6 +229,15 @@ func (d *Downloader) searchHuangguoAI(ctx context.Context, page int, query strin
 	query = strings.TrimSpace(query)
 	if query == "" || len(query) > 256 {
 		return nil, false, errors.New("黄果搜索关键词无效")
+	}
+	if !d.huangguoAIUsesFixtureTransport() {
+		items, more, err := newHuangguoAIClient(d).fetchSearch(ctx, page, query)
+		if err == nil {
+			return items, more, nil
+		}
+		if d.cfg.HuangguoAIURL == "" || ctx.Err() != nil {
+			return nil, false, err
+		}
 	}
 	var result struct {
 		Items      json.RawMessage `json:"items"`

@@ -66,8 +66,14 @@ type proxyRouter struct {
 	systemOverride bool
 }
 
+// forceDirectKey 标记本次请求即使配置了系统/手动代理也强制直连。
+type forceDirectKey struct{}
+
 func (router *proxyRouter) proxy(request *http.Request) (*url.URL, error) {
 	if request.URL.Hostname() == "127.0.0.1" || request.URL.Hostname() == "localhost" || request.URL.Hostname() == "::1" {
+		return nil, nil
+	}
+	if request.Context().Value(forceDirectKey{}) != nil {
 		return nil, nil
 	}
 	router.mu.RLock()

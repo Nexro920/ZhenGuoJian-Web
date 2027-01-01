@@ -16,13 +16,25 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"time"
 )
 
 var nativeUpdateServer = ""
 
-const nativeReleasePrefix = "https://github.com/wzdyf1992/ZhenGuoJian-Web/releases/"
+const (
+	nativeRepoURL       = "https://github.com/Nexro920/ZhenGuoJian-Web"
+	nativeReleasePrefix = "https://github.com/Nexro920/ZhenGuoJian-Web/releases/"
+)
 
-var nativeAppVersionPattern = regexp.MustCompile(`^\d+\.\d+\.\d+\+(\d+)$`)
+// nativeGitHubVersionURLs 为未配置自定义更新服务器时的默认更新源（直接读取仓库 main 分支 VERSION 文件）。
+// 优先国内直连镜像，回退 GitHub Raw 与 jsDelivr CDN，无需自建服务器，push 更新 VERSION 即生效。
+var nativeGitHubVersionURLs = []string{
+	"https://gh-proxy.org/https://raw.githubusercontent.com/Nexro920/ZhenGuoJian-Web/main/VERSION",
+	"https://raw.githubusercontent.com/Nexro920/ZhenGuoJian-Web/main/VERSION",
+	"https://fastly.jsdelivr.net/gh/Nexro920/ZhenGuoJian-Web@main/VERSION",
+}
+
+var nativeAppVersionPattern = regexp.MustCompile(`^(\d+)\.(\d+)\.(\d+)\+(\d+)$`)
 var nativeInstallIDPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
 type nativeUpdate struct {
@@ -48,13 +60,53 @@ func nativeAppBuildSlug() string {
 	return "hongguojian"
 }
 
-func nativeAppBuildNumber(version string) (int, bool) {
-	match := nativeAppVersionPattern.FindStringSubmatch(version)
+func parseNativeAppVersion(version string) (major, minor, patch, build int, ok bool) {
+	match := nativeAppVersionPattern.FindStringSubmatch(strings.TrimSpace(version))
 	if match == nil {
-		return 0, false
+		return 0, 0, 0, 0, false
 	}
-	number, err := strconv.Atoi(match[1])
-	return number, err == nil
+	var err error
+	if major, err = strconv.Atoi(match[1]); err != nil {
+		return 0, 0, 0, 0, false
+	}
+	if minor, err = strconv.Atoi(match[2]); err != nil {
+		return 0, 0, 0, 0, false
+	}
+	if patch, err = strconv.Atoi(match[3]); err != nil {
+		return 0, 0, 0, 0, false
+	}
+	if build, err = strconv.Atoi(match[4]); err != nil {
+		return 0, 0, 0, 0, false
+	}
+	return major, minor, patch, build, true
+}
+
+func nativeAppBuildNumber(version string) (int, bool) {
+	_, _, _, build, ok := parseNativeAppVersion(version)
+	return build, ok
+}
+
+func nativeVersionNewer(latest, current string) bool {
+	lMaj, lMin, lPat, lBuild, lOK := parseNativeAppVersion(latest)
+	cMaj, cMin, cPat, cBuild, cOK := parseNativeAppVersion(current)
+	if !lOK || !cOK {
+		return false
+	}
+	if lBuild != cBuild {
+		return lBuild > cBuild
+	}
+	if lMaj != cMaj {
+		return lMaj > cMaj
+	}
+	if lMin != cMin {
+		return lMin > cMin
+	}
+	return lPat > cPat
+}
+
+func validNativeUpdateURL(raw string) bool {
+	raw = strings.TrimSpace(raw)
+	return raw == nativeRepoURL || strings.HasPrefix(raw, nativeRepoURL+"/")
 }
 
 func (engine *nativeEngine) installID() (string, error) {
@@ -112,29 +164,31 @@ func (engine *nativeEngine) postUsage(ctx context.Context, server string, payloa
 }
 
 func (engine *nativeEngine) checkUpdate(ctx context.Context, version string) (nativeUpdate, error) {
-	current, valid := nativeAppBuildNumber(version)
-	if !valid {
+	if _, valid := nativeAppBuildNumber(version); !valid {
 		return nativeUpdate{}, errors.New("应用版本号无效")
 	}
 	servers := nativeUpdateServers()
-	if len(servers) == 0 {
-		return nativeUpdate{}, nil
-	}
 	var latest nativeUpdate
 	var err error
-	for _, server := range servers {
-		if latest, err = engine.fetchLatest(ctx, server); err == nil || ctx.Err() != nil {
-			break
+	if len(servers) > 0 {
+		for _, server := range servers {
+			if latest, err = engine.fetchLatest(ctx, server); err == nil || ctx.Err() != nil {
+				break
+			}
 		}
+	} else {
+		if len(nativeGitHubVersionURLs) == 0 {
+			return nativeUpdate{}, nil
+		}
+		latest, err = engine.fetchLatestFromGitHub(ctx)
 	}
 	if err != nil {
 		return nativeUpdate{}, err
 	}
-	number, valid := nativeAppBuildNumber(latest.Version)
-	if !valid || number <= current || !strings.HasPrefix(latest.URL, nativeReleasePrefix) {
+	if !nativeVersionNewer(latest.Version, version) || !validNativeUpdateURL(latest.URL) {
 		return nativeUpdate{}, nil
 	}
-	return nativeUpdate{Available: true, Version: latest.Version, URL: latest.URL}, nil
+	return nativeUpdate{Available: true, Version: strings.TrimSpace(latest.Version), URL: strings.TrimSpace(latest.URL)}, nil
 }
 
 func (engine *nativeEngine) fetchLatest(ctx context.Context, server string) (nativeUpdate, error) {
@@ -152,4 +206,64 @@ func (engine *nativeEngine) fetchLatest(ctx context.Context, server string) (nat
 	}
 	var latest nativeUpdate
 	return latest, json.NewDecoder(io.LimitReader(response.Body, 4096)).Decode(&latest)
+}
+
+func (engine *nativeEngine) fetchLatestFromGitHub(ctx context.Context) (nativeUpdate, error) {
+	var lastErr error
+	for _, rawURL := range nativeGitHubVersionURLs {
+		rawURL = strings.TrimSpace(rawURL)
+		if rawURL == "" {
+			continue
+		}
+		if ctx.Err() != nil {
+			return nativeUpdate{}, ctx.Err()
+		}
+		attemptCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		request, err := http.NewRequestWithContext(attemptCtx, http.MethodGet, rawURL, nil)
+		if err != nil {
+			cancel()
+			lastErr = err
+			continue
+		}
+		request.Header.Set("Accept", "text/plain")
+		request.Header.Set("Cache-Control", "no-cache")
+		response, err := engine.downloader.client.Do(request)
+		if err != nil && ctx.Err() == nil && engine.downloader.proxyRouter != nil {
+			if proxy, proxyErr := engine.downloader.proxyRouter.proxy(request); proxyErr == nil && proxy != nil {
+				cancel()
+				attemptCtx, cancel = context.WithTimeout(context.WithValue(ctx, forceDirectKey{}, true), 8*time.Second)
+				response, err = engine.downloader.client.Do(request.Clone(attemptCtx))
+			}
+		}
+		if err != nil {
+			cancel()
+			lastErr = err
+			continue
+		}
+		body, readErr := io.ReadAll(io.LimitReader(response.Body, 128))
+		response.Body.Close()
+		cancel()
+		if readErr != nil {
+			lastErr = readErr
+			continue
+		}
+		if response.StatusCode != http.StatusOK {
+			lastErr = fmt.Errorf("检查更新失败：HTTP %d", response.StatusCode)
+			continue
+		}
+		version := strings.TrimSpace(string(body))
+		if _, valid := nativeAppBuildNumber(version); !valid {
+			lastErr = errors.New("检查更新失败：远端版本号格式无效")
+			continue
+		}
+		return nativeUpdate{
+			Available: true,
+			Version:   version,
+			URL:       nativeRepoURL,
+		}, nil
+	}
+	if lastErr == nil {
+		lastErr = errors.New("检查更新失败：暂无可用更新源")
+	}
+	return nativeUpdate{}, lastErr
 }

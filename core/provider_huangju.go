@@ -173,8 +173,12 @@ func (d *Downloader) fetchHuangjuCatalogPage(ctx context.Context, page int, cate
 	}
 	if row["page"] != nil {
 		actualPage, valid := huangjuInteger(row["page"], 1000000)
-		if !valid || actualPage != page {
-			return nil, false, errors.New("剧果返回的页码与请求不符")
+		if !valid {
+			return nil, false, errors.New("剧果分页数据格式无效")
+		}
+		if actualPage != page {
+			// 站点分页封顶（例如仅返回前 100 页，超出回落末页），按已到底收敛。
+			return nil, false, nil
 		}
 	}
 	if len(rows) > pageSize {

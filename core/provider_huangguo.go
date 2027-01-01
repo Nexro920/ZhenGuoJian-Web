@@ -41,7 +41,7 @@ const (
 var (
 	huangguoAIBaseURL     = "https://huangguoai.com"
 	huangguoAIBaseMirrors = []string{"https://huangguoai.com", "https://ttvoij.ediayikma.cc", "https://thu.ediayikma.cc", "https://pku.ediayikma.cc", "https://fdu.ediayikma.cc", "https://thu.agdkczeyx.cc"}
-	huangguoVideoBaseURL  = "https://huangguo.video"
+	huangguoVideoBaseURL  = "https://huangguoai.world"
 
 	huangguoAISlugs     = []string{"recommend", "newest", "ai-duanju", "ai-manju", "ranks/hot"}
 	huangguoAITypeNames = map[string]string{"recommend": "精选推荐", "newest": "最近上新", "ai-duanju": "AI成人短剧", "ai-manju": "AI成人漫剧", "ranks/hot": "排行榜"}
@@ -100,7 +100,7 @@ func canonicalProviderSource(source string) string {
 	switch strings.ToLower(strings.TrimSpace(source)) {
 	case "huangguo", "huangguoai", "huangguoai.com":
 		return sourceHuangguoAI
-	case "huangguo-video", "huangguo.video":
+	case "huangguo-video", "huangguo.video", "huangguoai.fit", "huangguoai.world":
 		return sourceHuangguoVideo
 	case "huangdou", "tideember.cc", "xqjurgek.top":
 		return sourceHuangdou
@@ -264,8 +264,9 @@ func (d *Downloader) fetchHuangguoVideoDetail(ctx context.Context, sourceID stri
 	if !strings.HasPrefix(detailPath, "series/") && !strings.HasPrefix(detailPath, "video/") {
 		detailPath = "series/" + detailPath
 	}
-	detailURL := strings.TrimRight(huangguoVideoBaseURL, "/") + "/" + detailPath
-	body, err := d.fetchProviderText(ctx, detailURL, huangguoVideoBaseURL+"/")
+	baseURL := d.providerBaseURL(sourceHuangguoVideo)
+	detailURL := strings.TrimRight(baseURL, "/") + "/" + detailPath
+	body, err := d.fetchProviderText(ctx, detailURL, baseURL+"/")
 	if err != nil {
 		return Drama{}, nil, err
 	}
@@ -346,6 +347,11 @@ func (d *Downloader) fetchProviderRequest(ctx context.Context, rawURL, referer s
 					timeout = 12 * time.Second
 				} else {
 					timeout = 5 * time.Second
+				}
+			} else if parsed, err := url.Parse(candidate); err == nil {
+				host := strings.ToLower(parsed.Hostname())
+				if strings.HasSuffix(host, "huangguoai.fit") || strings.HasSuffix(host, "huangguoai.world") {
+					timeout = 30 * time.Second
 				}
 			}
 			method, requestBody := http.MethodGet, io.Reader(nil)
@@ -633,6 +639,9 @@ func parseHuangguoVideoEpisodes(rawHTML, pageURL string) []providerEpisode {
 		if len(link) < 2 {
 			continue
 		}
+		if huangguoInNonEpisodeBlock(rawHTML, strings.Index(rawHTML, block)) {
+			continue
+		}
 		path, key := huangguoVideoSourceID(link[1])
 		if key == "" || !strings.HasPrefix(path, "video/") {
 			continue
@@ -670,6 +679,34 @@ func parseDataHLS(rawHTML, pageURL string) string {
 		return normalizeProviderMediaURL(pageURL, m[1])
 	}
 	return ""
+}
+
+var huangguoNonEpisodeMarkers = []string{
+	"hg-search-suggest",
+	"hg-drama-card",
+	"vd-comment",
+	"vd-address",
+	"hg-web-recommend",
+}
+
+func huangguoInNonEpisodeBlock(rawHTML string, position int) bool {
+	if position <= 0 || position > len(rawHTML) {
+		return false
+	}
+	start := strings.LastIndex(rawHTML[:position], "<div")
+	if start < 0 {
+		start = strings.LastIndex(rawHTML[:position], "<section")
+	}
+	if start < 0 || position-start > 4000 {
+		return false
+	}
+	head := rawHTML[start:position]
+	for _, marker := range huangguoNonEpisodeMarkers {
+		if strings.Contains(head, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 func sortProviderEpisodes(episodes []providerEpisode) {

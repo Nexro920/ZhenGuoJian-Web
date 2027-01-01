@@ -48,10 +48,21 @@ var allKnownSources = []sourceSiteInfo{
 	{ID: "cloudfront", Name: "黄果旧版", Description: "旧 API 剧库", GroupID: "huangguo", GroupName: "黄果", EntryName: "旧版", Restricted: false, OnlineSearch: false},
 }
 
+// blockedSourceIDs 屏蔽上游已失效或不可用的站源（不对外展示、不参与检测、拒绝接口访问）。
+var blockedSourceIDs = map[string]bool{
+	"huangdou":   true,
+	"cloudfront": true,
+}
+
 func availableSourceSites() []sourceSiteInfo {
 	if core.AllSourcesEnabled() {
-		out := make([]sourceSiteInfo, len(allKnownSources))
-		copy(out, allKnownSources)
+		out := make([]sourceSiteInfo, 0, len(allKnownSources))
+		for _, s := range allKnownSources {
+			if blockedSourceIDs[s.ID] {
+				continue
+			}
+			out = append(out, s)
+		}
 		return out
 	}
 	return []sourceSiteInfo{allKnownSources[0]}

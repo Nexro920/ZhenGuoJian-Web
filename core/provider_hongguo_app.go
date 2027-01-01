@@ -159,6 +159,46 @@ func hongguoAppQuery(deviceID, installID string) url.Values {
 	}
 }
 
+const hongguoAppMinInterval = 600 * time.Millisecond
+
+var (
+	hongguoAppThrottleMu  sync.Mutex
+	hongguoAppLastRequest time.Time
+)
+
+func hongguoAppThrottle(ctx context.Context) error {
+	hongguoAppThrottleMu.Lock()
+	wait := hongguoAppMinInterval - time.Since(hongguoAppLastRequest)
+	hongguoAppThrottleMu.Unlock()
+	if wait > 0 {
+		select {
+		case <-time.After(wait):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	hongguoAppThrottleMu.Lock()
+	hongguoAppLastRequest = time.Now()
+	hongguoAppThrottleMu.Unlock()
+	return nil
+}
+
+func isLoopbackBaseURL(raw string) bool {
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(parsed.Hostname())
+	return host == "127.0.0.1" || host == "localhost" || host == "::1"
+}
+
+func (downloader *Downloader) shouldThrottleHongguo(base string) bool {
+	if isLoopbackBaseURL(base) {
+		return false
+	}
+	return downloader.limiter != nil && downloader.limiter.interval > 0
+}
+
 func (downloader *Downloader) hongguoAppRequest(ctx context.Context, method, path string, extra url.Values, payload any) (map[string]any, error) {
 	client := downloader.hongguoClient()
 	comment, _ := ctx.Value(hongguoCommentKey{}).(bool)
@@ -200,6 +240,11 @@ func (downloader *Downloader) hongguoAppRequest(ctx context.Context, method, pat
 	var lastErr error
 	rotations := 0
 	for attempt := 0; attempt < attempts; attempt++ {
+		if downloader.shouldThrottleHongguo(base) {
+			if err := hongguoAppThrottle(ctx); err != nil {
+				return nil, err
+			}
+		}
 		if attempt > 0 {
 			select {
 			case <-time.After(time.Duration(attempt) * time.Second):
@@ -212,9 +257,13 @@ func (downloader *Downloader) hongguoAppRequest(ctx context.Context, method, pat
 			return nil, err
 		}
 		request.Header.Set("User-Agent", hongguoAppUserAgent)
-		request.Header.Set("Accept", "application/json")
+		request.Header.Set("Accept", "application/json; charset=utf-8,application/x-protobuf")
 		request.Header.Set("X-XS-From-Web", "0")
 		request.Header.Set("Sdk-Version", "2")
+		request.Header.Set("X-Tt-Request-Tag", "t=0;n=0")
+		request.Header.Set("Passport-Sdk-Version", "50561")
+		request.Header.Set("X-Vc-Bdturing-Sdk-Version", "3.7.2.cn")
+		request.Header.Set("X-Tt-Dt", "")
 		var commentNonce hongguoCommentNonce
 		if comment {
 			commentNonce, err = newHongguoCommentNonce()

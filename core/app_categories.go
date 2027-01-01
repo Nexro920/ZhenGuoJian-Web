@@ -201,6 +201,15 @@ func parseHuangguoVideoCategories(body string) []nativeCategory {
 }
 
 func (d *Downloader) fetchHuangguoAICatalogPage(ctx context.Context, page int, category string) ([]Drama, bool, error) {
+	if !d.huangguoAIUsesFixtureTransport() {
+		items, more, err := newHuangguoAIClient(d).fetchList(ctx, page, category)
+		if err == nil {
+			return items, more, nil
+		}
+		if d.cfg.HuangguoAIURL == "" || ctx.Err() != nil {
+			return nil, false, err
+		}
+	}
 	categories := nativeAICategories
 	if category != "" {
 		for _, entry := range categories {

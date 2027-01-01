@@ -44,9 +44,14 @@ func newHuangguoBrowserTransport(base http.RoundTripper, downloader *Downloader)
 }
 
 func (transport *huangguoBrowserTransport) matches(request *http.Request) bool {
-	return (request.Method == http.MethodGet || request.Method == http.MethodHead) &&
-		(request.URL.Scheme == "http" || request.URL.Scheme == "https") &&
-		(strings.EqualFold(request.URL.Host, transport.host) || strings.EqualFold(request.URL.Hostname(), "huangguo.video"))
+	if (request.Method != http.MethodGet && request.Method != http.MethodHead) ||
+		(request.URL.Scheme != "http" && request.URL.Scheme != "https") {
+		return false
+	}
+	host := strings.ToLower(request.URL.Hostname())
+	return strings.EqualFold(request.URL.Host, transport.host) ||
+		strings.EqualFold(host, transport.host) ||
+		host == "huangguo.video" || host == "huangguoai.fit" || host == "huangguoai.world"
 }
 
 func (transport *huangguoBrowserTransport) createClient(proxy string) (browserHTTPClient, error) {
@@ -66,6 +71,10 @@ func (transport *huangguoBrowserTransport) createClient(proxy string) (browserHT
 	}
 	if transport.insecure {
 		options = append(options, tlsclient.WithInsecureSkipVerify())
+	}
+	if proxy == "" {
+		// 直连时启用 IPv4 优先与多地址轮换，规避 Cloudflare IPv6 偶发 read reset。
+		options = append(options, tlsclient.WithDialContext(dialProviderPreferIPv4))
 	}
 	return tlsclient.NewHttpClient(tlsclient.NewNoopLogger(), options...)
 }

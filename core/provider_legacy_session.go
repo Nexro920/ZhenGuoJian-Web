@@ -191,6 +191,13 @@ func (d *Downloader) bootstrapLegacySession(ctx context.Context, state legacySes
 			payload, err := d.legacyRequest(ctx, http.MethodPost, "/api/app/mine/login/h5", map[string]any{
 				"devID": access.DeviceID, "sysType": "ios", "isAppStore": false,
 			}, access)
+			if err != nil && isLegacyLoginThrottle(err) {
+				// 代理/VPN 出口 IP 触发 4007 频率风控时改直连重试一次。
+				payload, err = d.legacyRequest(context.WithValue(ctx, forceDirectKey{}, true),
+					http.MethodPost, "/api/app/mine/login/h5", map[string]any{
+						"devID": access.DeviceID, "sysType": "ios", "isAppStore": false,
+					}, access)
+			}
 			if err != nil {
 				return access, state, fmt.Errorf("黄果访客登录失败: %w", err)
 			}
@@ -213,6 +220,14 @@ func (d *Downloader) bootstrapLegacySession(ctx context.Context, state legacySes
 
 func validLegacyProtocol(protocol legacyProtocol) bool {
 	return len(protocol.InterfaceKey) > 0 && len(protocol.InterfaceKey) <= 512 && len(protocol.ParamKey) == 16 && len(protocol.ParamIV) == 16
+}
+
+func isLegacyLoginThrottle(err error) bool {
+	var apiErr *legacyAPIError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	return apiErr.code == "4007" || strings.Contains(strings.ToLower(apiErr.message), "too frequently")
 }
 
 func parseLegacyProtocol(script string) (legacyProtocol, error) {

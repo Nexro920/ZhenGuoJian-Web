@@ -45,39 +45,41 @@ type Config struct {
 }
 
 type Downloader struct {
-	rankings              rankingCache
-	cfg                   Config
-	client                *http.Client
-	huangdouDetails       map[string]huangdouDetailEntry
-	huangdouDetailPending map[string]*huangdouDetailCall
-	providerMu            sync.Mutex
-	providerHosts         map[string]string
-	limiter               *requestLimiter
-	proxyRouter           *proxyRouter
-	hongguoOnce           sync.Once
-	hongguo               *hongguoAppClient
-	huangjuOnce           sync.Once
-	huangju               *huangjuAPIClient
-	yeguoOnce             sync.Once
-	yeguo                 *yeguoAPIClient
-	soraniOnce            sync.Once
-	sorani                *soraniAPIClient
-	dsdCatalog            dsdCatalogState
-	diagnostics           *diagnosticLog
-	apiMu                 sync.Mutex
-	apiBase               string
-	apiFailures           map[string]time.Time
-	apiPending            *apiDiscoveryCall
-	legacyOnce            sync.Once
-	legacy                *legacyAPIClient
-	previewMu             sync.Mutex
-	previewSessions       map[string]*huangguoPreviewSession
-	edgeMu                sync.Mutex
-	edgeSessions          map[string]*huangguoEdgeSession
-	edgePending           map[string]*huangguoEdgeSessionCall
-	edgeModes             map[string]string
-	huangdouClientOnce    sync.Once
-	huangdouInsecure      *http.Client
+	rankings                rankingCache
+	cfg                     Config
+	client                  *http.Client
+	huangdouDetails         map[string]huangdouDetailEntry
+	huangdouDetailPending   map[string]*huangdouDetailCall
+	providerMu              sync.Mutex
+	providerHosts           map[string]string
+	discoveredProviderHosts map[string][]string
+	huangguoAIDiscoveredAt  time.Time
+	limiter                 *requestLimiter
+	proxyRouter             *proxyRouter
+	hongguoOnce             sync.Once
+	hongguo                 *hongguoAppClient
+	huangjuOnce             sync.Once
+	huangju                 *huangjuAPIClient
+	yeguoOnce               sync.Once
+	yeguo                   *yeguoAPIClient
+	soraniOnce              sync.Once
+	sorani                  *soraniAPIClient
+	dsdCatalog              dsdCatalogState
+	diagnostics             *diagnosticLog
+	apiMu                   sync.Mutex
+	apiBase                 string
+	apiFailures             map[string]time.Time
+	apiPending              *apiDiscoveryCall
+	legacyOnce              sync.Once
+	legacy                  *legacyAPIClient
+	previewMu               sync.Mutex
+	previewSessions         map[string]*huangguoPreviewSession
+	edgeMu                  sync.Mutex
+	edgeSessions            map[string]*huangguoEdgeSession
+	edgePending             map[string]*huangguoEdgeSessionCall
+	edgeModes               map[string]string
+	huangdouClientOnce      sync.Once
+	huangdouInsecure        *http.Client
 }
 
 func defaultConfig() Config { return Config{MaxPagesPerSort: 50, PageSize: 30, Retries: 2} }
@@ -287,6 +289,7 @@ func newNativeEngine(directory, downloads string) (*nativeEngine, error) {
 		engine.defaultDownloads = filepath.Clean(downloads)
 	}
 	engine.loadResourceSettings()
+	loadUpstreamConfig(directory)
 	d.loadRankingCache()
 	engine.loadCatalogCache()
 	engine.covers = newNativeCoverCache(directory, d)

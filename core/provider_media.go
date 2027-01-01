@@ -28,8 +28,18 @@ func (d *Downloader) providerBaseURL(source string) string {
 	switch source {
 	case sourceHuangguoAI:
 		configured, fallback = d.cfg.HuangguoAIURL, huangguoAIBaseURL
+		d.providerMu.Lock()
+		if preferred := d.providerHosts[sourceHuangguoAI]; preferred != "" && configured == "" {
+			fallback = preferred
+		}
+		d.providerMu.Unlock()
 	case sourceHuangguoVideo:
 		configured, fallback = d.cfg.HuangguoVideoURL, huangguoVideoBaseURL
+		d.providerMu.Lock()
+		if preferred := d.providerHosts[sourceHuangguoVideo]; preferred != "" && configured == "" {
+			fallback = preferred
+		}
+		d.providerMu.Unlock()
 	case sourceHuangdou:
 		configured, fallback = d.cfg.HuangdouURL, huangdouBaseURL
 	case sourceHongguo:
@@ -59,9 +69,9 @@ func providerSourceForURL(raw string) string {
 	}
 	host := strings.ToLower(parsed.Hostname())
 	switch {
-	case host == "huangguoai.com" || strings.HasSuffix(host, ".ediayikma.cc") || strings.HasSuffix(host, ".agdkczeyx.cc"):
+	case host == "huangguoai.com" || host == "www.huangguoai.com" || isHuangguoAIMirrorHost(host):
 		return sourceHuangguoAI
-	case host == "huangguo.video":
+	case host == "huangguo.video" || host == "huangguoai.fit" || host == "huangguoai.world":
 		return sourceHuangguoVideo
 	case host == "tideember.cc" || host == "xqjurgek.top":
 		return sourceHuangdou
@@ -89,6 +99,19 @@ func providerSourceForURL(raw string) string {
 
 func (d *Downloader) providerURLCandidates(raw string) []string {
 	source := providerSourceForURL(raw)
+	if source == sourceHuangguoVideo {
+		parsed, _ := url.Parse(raw)
+		d.providerMu.Lock()
+		preferred := d.providerHosts[sourceHuangguoVideo]
+		d.providerMu.Unlock()
+		target := firstNonEmpty(d.cfg.HuangguoVideoURL, preferred)
+		if target != "" {
+			if rewritten := rehostProviderURL(parsed, target); rewritten != "" {
+				return []string{rewritten}
+			}
+		}
+		return []string{raw}
+	}
 	if source == "" || source == sourceHuangju || source == sourceYeguo {
 		return []string{raw}
 	}
@@ -210,7 +233,7 @@ func (d *Downloader) resolveProviderMedia(ctx context.Context, task Task) (provi
 		return providerMedia{}, fmt.Errorf("%s 未返回有效播放地址，请刷新章节或确认站点访问权限", chapter.Source)
 	}
 	parsed, _ := url.Parse(media.URL)
-	if strings.HasSuffix(strings.ToLower(parsed.Path), ".m3u8") {
+	if media.Playlist == "" && strings.HasSuffix(strings.ToLower(parsed.Path), ".m3u8") {
 		playlist, finalURL, err := d.fetchMediaPlaylist(ctx, media.URL, media.Referer)
 		if err != nil {
 			return providerMedia{}, fmt.Errorf("获取播放列表失败: %w", err)

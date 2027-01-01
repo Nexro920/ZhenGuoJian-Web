@@ -26,7 +26,7 @@ func withUpdateServer(t *testing.T, handler http.HandlerFunc) *nativeEngine {
 }
 
 func TestNativeCheckUpdate(t *testing.T) {
-	latest := `{"version":"1.0.2+102","url":"https://github.com/wzdyf1992/ZhenGuoJian-Web/releases/tag/v1.0.2-102"}`
+	latest := `{"version":"1.0.2+102","url":"https://github.com/Nexro920/ZhenGuoJian-Web/releases/tag/v1.0.2-102"}`
 	engine := withUpdateServer(t, func(writer http.ResponseWriter, request *http.Request) {
 		if request.Method != http.MethodGet || request.URL.Path != "/v1/latest" || request.URL.RawQuery != "" {
 			http.Error(writer, "invalid", http.StatusBadRequest)
@@ -42,9 +42,18 @@ func TestNativeCheckUpdate(t *testing.T) {
 	if update, err = engine.checkUpdate(context.Background(), "1.0.2+102"); err != nil || update.Available {
 		t.Fatalf("same build update = %+v, err = %v", update, err)
 	}
+	// 同构建号但语义版本更高时也应提示更新
+	latest = `{"version":"1.0.3+102","url":"https://github.com/Nexro920/ZhenGuoJian-Web"}`
+	if update, err = engine.checkUpdate(context.Background(), "1.0.2+102"); err != nil || !update.Available || update.Version != "1.0.3+102" {
+		t.Fatalf("higher semver same build = %+v, err = %v", update, err)
+	}
 	latest = `{"version":"9.0.0+900","url":"https://example.test/app.apk"}`
 	if update, err = engine.checkUpdate(context.Background(), "1.0.1+101"); err != nil || update.Available {
 		t.Fatalf("foreign url update = %+v, err = %v", update, err)
+	}
+	latest = `{"version":"9.0.0+900","url":"https://github.com/Nexro920/ZhenGuoJian-Web-fake"}`
+	if update, err = engine.checkUpdate(context.Background(), "1.0.1+101"); err != nil || update.Available {
+		t.Fatalf("lookalike repo url update = %+v, err = %v", update, err)
 	}
 	latest = `{}`
 	if update, err = engine.checkUpdate(context.Background(), "1.0.1+101"); err != nil || update.Available {
@@ -55,10 +64,54 @@ func TestNativeCheckUpdate(t *testing.T) {
 	}
 }
 
+func TestNativeCheckUpdateFromGitHubVersion(t *testing.T) {
+	badMirror := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "<html>bad gateway</html>", http.StatusBadGateway)
+	}))
+	t.Cleanup(badMirror.Close)
+
+	remoteVersion := "1.0.14+114\n"
+	goodMirror := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(remoteVersion))
+	}))
+	t.Cleanup(goodMirror.Close)
+
+	prevServer := nativeUpdateServer
+	prevURLs := nativeGitHubVersionURLs
+	nativeUpdateServer = ""
+	nativeGitHubVersionURLs = []string{badMirror.URL, goodMirror.URL}
+	t.Cleanup(func() {
+		nativeUpdateServer = prevServer
+		nativeGitHubVersionURLs = prevURLs
+	})
+
+	engine, err := newNativeEngine(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	update, err := engine.checkUpdate(context.Background(), "1.0.13+113")
+	if err != nil || !update.Available || update.Version != "1.0.14+114" || update.URL != nativeRepoURL {
+		t.Fatalf("expected github version update, got %+v err=%v", update, err)
+	}
+	update, err = engine.checkUpdate(context.Background(), "1.0.14+114")
+	if err != nil || update.Available {
+		t.Fatalf("expected no update on same version, got %+v err=%v", update, err)
+	}
+	update, err = engine.checkUpdate(context.Background(), "1.0.15+115")
+	if err != nil || update.Available {
+		t.Fatalf("expected no update on newer local version, got %+v err=%v", update, err)
+	}
+}
+
 func TestNativeUpdateServerUnset(t *testing.T) {
 	previous := nativeUpdateServer
+	prevURLs := nativeGitHubVersionURLs
 	nativeUpdateServer = ""
-	defer func() { nativeUpdateServer = previous }()
+	nativeGitHubVersionURLs = nil
+	defer func() {
+		nativeUpdateServer = previous
+		nativeGitHubVersionURLs = prevURLs
+	}()
 	engine, err := newNativeEngine(t.TempDir(), "")
 	if err != nil {
 		t.Fatal(err)
@@ -119,7 +172,7 @@ func TestNativeUpdateServerFallback(t *testing.T) {
 			writer.WriteHeader(http.StatusNoContent)
 			return
 		}
-		writer.Write([]byte(`{"version":"1.0.2+102","url":"https://github.com/wzdyf1992/ZhenGuoJian-Web/releases/tag/v1.0.2-102"}`))
+		writer.Write([]byte(`{"version":"1.0.2+102","url":"https://github.com/Nexro920/ZhenGuoJian-Web/releases/tag/v1.0.2-102"}`))
 	})
 	nativeUpdateServer = down.URL + "/ , " + nativeUpdateServer
 

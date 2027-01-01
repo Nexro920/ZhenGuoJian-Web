@@ -36,7 +36,7 @@ func mediaRequestHeaders(request *http.Request, referer string) {
 
 func (d *Downloader) isHuangguoVideoURL(address *url.URL) bool {
 	configured, err := url.Parse(d.providerBaseURL(sourceHuangguoVideo))
-	return address != nil && (strings.EqualFold(address.Hostname(), "huangguo.video") || err == nil && strings.EqualFold(address.Host, configured.Host))
+	return address != nil && (strings.EqualFold(address.Hostname(), "huangguo.video") || strings.EqualFold(address.Hostname(), "huangguoai.fit") || strings.EqualFold(address.Hostname(), "huangguoai.world") || err == nil && strings.EqualFold(address.Host, configured.Host))
 }
 
 func (d *Downloader) previewSession(origin string) *huangguoPreviewSession {
@@ -166,14 +166,27 @@ func (d *Downloader) doMediaRequestWithClient(request *http.Request, client *htt
 			request.Header.Set("X-Preview-Token", token)
 		}
 		response, err := client.Do(request)
-		if err != nil && (request.Body == nil || request.GetBody != nil) && isHuangdouCertError(request.URL.Hostname(), err) {
-			retryReq := request.Clone(request.Context())
-			if request.GetBody != nil {
-				if body, bodyErr := request.GetBody(); bodyErr == nil {
-					retryReq.Body = body
+		if err != nil && request.Context().Err() == nil && (request.Body == nil || request.GetBody != nil) {
+			cloneReq := func(ctx context.Context) *http.Request {
+				cloned := request.Clone(ctx)
+				if request.GetBody != nil {
+					if body, bodyErr := request.GetBody(); bodyErr == nil {
+						cloned.Body = body
+					}
+				}
+				return cloned
+			}
+			if isHuangdouCertError(request.URL.Hostname(), err) {
+				response, err = d.huangdouInsecureHTTPClient(client).Do(cloneReq(request.Context()))
+			} else if d.proxyRouter != nil {
+				if proxy, proxyErr := d.proxyRouter.proxy(request); proxyErr == nil && proxy != nil {
+					response, err = client.Do(cloneReq(context.WithValue(request.Context(), forceDirectKey{}, true)))
 				}
 			}
-			response, err = d.huangdouInsecureHTTPClient(client).Do(retryReq)
+			if err != nil && request.Context().Err() == nil && (request.Method == http.MethodGet || request.Method == http.MethodHead) {
+				// 瞬时连接重置/EOF（如 CDN 复用空闲连接关闭）时重试一次。
+				response, err = client.Do(cloneReq(request.Context()))
+			}
 		}
 		if err != nil {
 			return nil, err
